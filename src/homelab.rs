@@ -1,17 +1,29 @@
 use crate::config::Config;
 use crate::db::Database;
-use crate::models::{DeleteResult, HomelabStatus, MediaType, RequestResult};
+use crate::models::{DeleteResult, HomelabStatus, MediaType, RequestResult, TvdbMapping};
+use crate::tmdb::TmdbClient;
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
 pub struct HomelabClient {
     client: Client,
     config: Config,
+    tmdb: Arc<TmdbClient>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Missing TVDB ID. Link this series to TheTVDB in TMDB before requesting it.")]
+pub struct MissingTvdbId;
+
+enum SeerrRequestError {
+    Rejected(anyhow::Error),
+    Unconfirmed(anyhow::Error),
 }
 
 #[derive(Debug, Deserialize)]
@@ -40,6 +52,8 @@ struct SonarrSeries {
     id: i64,
     #[serde(rename = "tmdbId", default)]
     tmdb_id: Option<i64>,
+    #[serde(rename = "tvdbId")]
+    tvdb_id: Option<i64>,
     #[serde(default)]
     monitored: bool,
     statistics: Option<SonarrStats>,
@@ -75,7 +89,7 @@ struct SeerrMediaInfo {
 }
 
 impl HomelabClient {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config, tmdb: Arc<TmdbClient>) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(1)
@@ -84,7 +98,11 @@ impl HomelabClient {
             .user_agent("BollySeerr/0.1.1")
             .build()
             .expect("failed to build reqwest client");
-        Self { client, config }
+        Self {
+            client,
+            config,
+            tmdb,
+        }
     }
 
     pub async fn sync_all_statuses(&self, db: &Database) -> Result<usize> {
@@ -139,12 +157,44 @@ impl HomelabClient {
             }
         }
 
+        let items = db.get_all_items()?;
+        let tvdb_by_tmdb: HashMap<_, _> = items
+            .iter()
+            .filter_map(|item| match item.tvdb_mapping {
+                TvdbMapping::Linked(tvdb_id) if item.media_type == MediaType::Tv => {
+                    Some((item.tmdb_id, tvdb_id))
+                }
+                _ => None,
+            })
+            .collect();
+        let tmdb_by_tvdb: HashMap<_, _> = tvdb_by_tmdb
+            .iter()
+            .map(|(&tmdb_id, &tvdb_id)| (tvdb_id, tmdb_id))
+            .collect();
+
         // 3. Check Sonarr series (higher fidelity for web series)
         if let Some(ref sonarr_key) = self.config.sonarr_api_key {
             match self.fetch_sonarr_series(sonarr_key).await {
                 Ok(series_list) => {
                     for s in series_list {
-                        if let Some(tmdb_id) = s.tmdb_id {
+                        let mapped_tmdb = s.tvdb_id.and_then(|id| tmdb_by_tvdb.get(&id).copied());
+                        let reported_tmdb = s.tmdb_id.filter(|id| *id > 0);
+                        let expected_tvdb =
+                            reported_tmdb.and_then(|id| tvdb_by_tmdb.get(&id).copied());
+                        let tvdb_conflict = expected_tvdb
+                            .zip(s.tvdb_id.filter(|id| *id > 0))
+                            .is_some_and(|(expected, reported)| expected != reported);
+                        let tmdb_conflict = mapped_tmdb
+                            .zip(reported_tmdb)
+                            .is_some_and(|(expected, reported)| expected != reported);
+                        if tvdb_conflict || tmdb_conflict {
+                            warn!(
+                                "Sonarr series {} has conflicting TVDB and TMDB mappings",
+                                s.id
+                            );
+                            continue;
+                        }
+                        if let Some(tmdb_id) = mapped_tmdb.or(reported_tmdb) {
                             let st = if let Some(stats) = s.statistics {
                                 if stats.episode_count > 0
                                     && stats.episode_file_count >= stats.episode_count
@@ -172,7 +222,6 @@ impl HomelabClient {
         }
 
         // Apply statuses to all items in local SQLite DB
-        let items = db.get_all_items()?;
         let mut updated = 0;
 
         for item in items {
@@ -224,6 +273,20 @@ impl HomelabClient {
         media_type: MediaType,
         seasons: Option<String>,
     ) -> Result<RequestResult> {
+        db.get_item(tmdb_id, media_type)?
+            .ok_or_else(|| anyhow!("Item not found in catalog"))?;
+
+        let tvdb_id = if media_type == MediaType::Tv {
+            let mapping = self.tmdb.get_tvdb_mapping(tmdb_id).await?;
+            db.update_tvdb_mapping(tmdb_id, mapping)?;
+            match mapping {
+                TvdbMapping::Linked(id) => Some(id),
+                _ => return Err(MissingTvdbId.into()),
+            }
+        } else {
+            None
+        };
+
         // 1. Primary path: Request via Seerr API
         if let Some(seerr_key) = self.config.resolve_seerr_api_key() {
             match self
@@ -232,7 +295,7 @@ impl HomelabClient {
             {
                 Ok(seerr_req_id) => {
                     info!(
-                        "Successfully requested {:?} (TMDB {}) via Seerr (request_id={:?})",
+                        "Successfully requested {:?} (TMDB {}) via Seerr (request_id={})",
                         media_type, tmdb_id, seerr_req_id
                     );
                     db.update_homelab_status(
@@ -241,7 +304,7 @@ impl HomelabClient {
                         HomelabStatus::Requested,
                         None,
                         None,
-                        seerr_req_id,
+                        Some(seerr_req_id),
                     )?;
                     return Ok(RequestResult {
                         success: true,
@@ -250,7 +313,8 @@ impl HomelabClient {
                         via: "seerr".to_string(),
                     });
                 }
-                Err(e) => {
+                Err(SeerrRequestError::Unconfirmed(error)) => return Err(error),
+                Err(SeerrRequestError::Rejected(e)) => {
                     warn!(
                         "Seerr request failed for {:?} TMDB {}, falling back to direct Radarr/Sonarr: {e:#}",
                         media_type, tmdb_id
@@ -289,7 +353,10 @@ impl HomelabClient {
                     .sonarr_api_key
                     .as_ref()
                     .ok_or_else(|| anyhow!("Neither Seerr nor Sonarr API key is configured"))?;
-                let sonarr_id = self.request_via_sonarr(sonarr_key, tmdb_id).await?;
+                let tvdb_id = tvdb_id.ok_or(MissingTvdbId)?;
+                let sonarr_id = self
+                    .request_via_sonarr(sonarr_key, tmdb_id, tvdb_id)
+                    .await?;
                 db.update_homelab_status(
                     tmdb_id,
                     MediaType::Tv,
@@ -634,7 +701,7 @@ impl HomelabClient {
         tmdb_id: i64,
         media_type: MediaType,
         seasons: Option<String>,
-    ) -> Result<Option<i64>> {
+    ) -> std::result::Result<i64, SeerrRequestError> {
         let url = format!("{}/api/v1/request", self.config.seerr_url);
         let body = match media_type {
             MediaType::Movie => json!({
@@ -659,17 +726,35 @@ impl HomelabClient {
             .json(&body)
             .send()
             .await
-            .context("Failed to send POST /api/v1/request to Seerr")?;
+            .map_err(|error| {
+                if error.is_connect() {
+                    SeerrRequestError::Rejected(anyhow!("Could not connect to Jellyseerr"))
+                } else {
+                    SeerrRequestError::Unconfirmed(anyhow!(
+                        "Jellyseerr did not confirm the request. Check Jellyseerr before retrying."
+                    ))
+                }
+            })?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("Seerr request failed ({status}): {err_text}"));
+        let status = resp.status();
+        if !status.is_success() {
+            let error = anyhow!("Jellyseerr returned HTTP {status}");
+            return Err(match status.as_u16() {
+                400 | 401 | 403 | 404 | 422 => SeerrRequestError::Rejected(error),
+                _ => SeerrRequestError::Unconfirmed(error),
+            });
         }
 
-        let val: serde_json::Value = resp.json().await.unwrap_or_default();
-        let req_id = val.get("id").and_then(serde_json::Value::as_i64);
-        Ok(req_id)
+        let val: serde_json::Value = resp.json().await.map_err(|_| {
+            SeerrRequestError::Unconfirmed(anyhow!(
+                "Jellyseerr did not return a readable request ID. Check Jellyseerr before retrying."
+            ))
+        })?;
+        positive_id(&val).ok_or_else(|| {
+            SeerrRequestError::Unconfirmed(anyhow!(
+                "Jellyseerr did not return a valid request ID. Check Jellyseerr before retrying."
+            ))
+        })
     }
 
     async fn fetch_radarr_movies(&self, api_key: &str) -> Result<Vec<RadarrMovie>> {
@@ -765,10 +850,7 @@ impl HomelabClient {
         }
 
         let created: serde_json::Value = add_resp.json().await?;
-        Ok(created
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0))
+        positive_id(&created).ok_or_else(|| anyhow!("Radarr did not return a valid movie ID"))
     }
 
     async fn fetch_sonarr_series(&self, api_key: &str) -> Result<Vec<SonarrSeries>> {
@@ -789,14 +871,18 @@ impl HomelabClient {
         Ok(series)
     }
 
-    async fn request_via_sonarr(&self, api_key: &str, tmdb_id: i64) -> Result<i64> {
+    async fn request_via_sonarr(&self, api_key: &str, tmdb_id: i64, tvdb_id: i64) -> Result<i64> {
         let existing = self.fetch_sonarr_series(api_key).await?;
-        if let Some(found) = existing.into_iter().find(|s| s.tmdb_id == Some(tmdb_id)) {
+        if let Some(found) = existing.into_iter().find(|series| {
+            series.id > 0
+                && series.tvdb_id == Some(tvdb_id)
+                && series.tmdb_id.is_none_or(|id| id == 0 || id == tmdb_id)
+        }) {
             return Ok(found.id);
         }
 
         let lookup_url = format!(
-            "{}/api/v3/series/lookup?term=tmdb:{tmdb_id}",
+            "{}/api/v3/series/lookup?term=tvdb:{tvdb_id}",
             self.config.sonarr_url
         );
         let lookup_resp = self
@@ -813,11 +899,19 @@ impl HomelabClient {
             ));
         }
 
-        let mut results: Vec<serde_json::Value> = lookup_resp.json().await?;
+        let results: Vec<serde_json::Value> = lookup_resp.json().await?;
         let mut series_json = results
-            .drain(..)
-            .next()
-            .ok_or_else(|| anyhow!("No series found in Sonarr lookup for tmdb:{tmdb_id}"))?;
+            .into_iter()
+            .find(|series| {
+                series.get("tvdbId").and_then(serde_json::Value::as_i64) == Some(tvdb_id)
+                    && series
+                        .get("tmdbId")
+                        .and_then(serde_json::Value::as_i64)
+                        .is_none_or(|id| id == 0 || id == tmdb_id)
+            })
+            .ok_or_else(|| {
+                anyhow!("Sonarr did not return a matching series for TVDB ID {tvdb_id}")
+            })?;
 
         let root_folders: Vec<RadarrRootFolder> = self
             .client
@@ -873,9 +967,13 @@ impl HomelabClient {
         }
 
         let created: serde_json::Value = add_resp.json().await?;
-        Ok(created
-            .get("id")
-            .and_then(serde_json::Value::as_i64)
-            .unwrap_or(0))
+        positive_id(&created).ok_or_else(|| anyhow!("Sonarr did not return a valid series ID"))
     }
+}
+
+fn positive_id(value: &serde_json::Value) -> Option<i64> {
+    value
+        .get("id")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|id| *id > 0)
 }

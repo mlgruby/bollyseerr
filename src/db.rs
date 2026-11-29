@@ -1,4 +1,6 @@
-use crate::models::{HomelabStatus, MediaCreditsAndKeywords, MediaItem, MediaType, SyncStatus};
+use crate::models::{
+    HomelabStatus, MediaCreditsAndKeywords, MediaItem, MediaType, SyncStatus, TvdbMapping,
+};
 use anyhow::{Context, Result};
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -96,6 +98,7 @@ impl Database {
                 seerr_request_id INTEGER,
                 updated_at TEXT NOT NULL,
                 keywords_json TEXT,
+                tvdb_id INTEGER,
                 PRIMARY KEY (tmdb_id, media_type)
             );
 
@@ -116,13 +119,24 @@ impl Database {
                 PRIMARY KEY (tmdb_id, media_type)
             );",
         )?;
-        let has_keywords: bool = tx.query_row(
-            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('media_items') WHERE name = 'keywords_json')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_keywords {
-            tx.execute("ALTER TABLE media_items ADD COLUMN keywords_json TEXT", [])?;
+        for (name, alter) in [
+            (
+                "keywords_json",
+                "ALTER TABLE media_items ADD COLUMN keywords_json TEXT",
+            ),
+            (
+                "tvdb_id",
+                "ALTER TABLE media_items ADD COLUMN tvdb_id INTEGER",
+            ),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info('media_items') WHERE name = ?1)",
+                [name],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute(alter, [])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -165,13 +179,13 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json, tvdb_id
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24, ?25
+                ?20, ?21, ?22, ?23, ?24, ?25, ?26
             )
             ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
                 title = excluded.title,
@@ -192,7 +206,14 @@ impl Database {
                 trailer_key = COALESCE(excluded.trailer_key, media_items.trailer_key),
                 season_count = COALESCE(excluded.season_count, media_items.season_count),
                 latest_season_number = COALESCE(excluded.latest_season_number, media_items.latest_season_number),
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                tvdb_id = COALESCE(excluded.tvdb_id, media_items.tvdb_id),
+                homelab_status = CASE
+                    WHEN excluded.media_type = 'tv' AND excluded.tvdb_id = 0
+                         AND media_items.homelab_status = 'requested'
+                         AND COALESCE(media_items.sonarr_id, 0) <= 0
+                         AND COALESCE(media_items.seerr_request_id, 0) <= 0
+                    THEN 'unrequested' ELSE media_items.homelab_status END",
         )?;
 
         stmt.execute(params![
@@ -221,7 +242,33 @@ impl Database {
             item.seerr_request_id,
             now,
             keywords_json,
+            Self::encode_tvdb_mapping(item.tvdb_mapping),
         ])?;
+        Ok(())
+    }
+
+    // NULL is unverified metadata. Zero is a verified absence from TMDB.
+    fn encode_tvdb_mapping(mapping: TvdbMapping) -> Option<i64> {
+        match mapping {
+            TvdbMapping::Unknown => None,
+            TvdbMapping::Missing => Some(0),
+            TvdbMapping::Linked(id) => Some(id),
+        }
+    }
+
+    pub fn update_tvdb_mapping(&self, tmdb_id: i64, mapping: TvdbMapping) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE media_items SET tvdb_id = ?1,
+                 homelab_status = CASE
+                     WHEN ?1 = 0 AND homelab_status = 'requested'
+                          AND COALESCE(sonarr_id, 0) <= 0 AND COALESCE(seerr_request_id, 0) <= 0
+                     THEN 'unrequested' ELSE homelab_status END
+             WHERE tmdb_id = ?2 AND media_type = 'tv'",
+            params![Self::encode_tvdb_mapping(mapping), tmdb_id],
+        )?;
+        drop(conn);
+        self.invalidate_cache();
         Ok(())
     }
 
@@ -301,7 +348,7 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json, tvdb_id
              FROM media_items
              ORDER BY release_date DESC, popularity DESC",
         )?;
@@ -322,7 +369,7 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json, tvdb_id
              FROM media_items
              WHERE tmdb_id = ?1 AND media_type = ?2",
         )?;
@@ -357,6 +404,10 @@ impl Database {
             genres: serde_json::from_str(&genres_str).unwrap_or_default(),
             ott_providers: serde_json::from_str(&ott_str).unwrap_or_default(),
             keywords: keywords_json.and_then(|value| serde_json::from_str(&value).ok()),
+            tvdb_mapping: match row.get::<_, Option<i64>>(25)? {
+                Some(value) => TvdbMapping::from_external_id(Some(value)),
+                None => TvdbMapping::Unknown,
+            },
             release_type: row.get(15)?,
             trailer_key: row.get(16)?,
             season_count: row.get(17)?,

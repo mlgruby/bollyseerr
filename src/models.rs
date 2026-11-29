@@ -58,6 +58,24 @@ impl HomelabStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TvdbMapping {
+    #[default]
+    Unknown,
+    Missing,
+    Linked(i64),
+}
+
+impl TvdbMapping {
+    pub fn from_external_id(id: Option<i64>) -> Self {
+        match id.filter(|id| *id > 0) {
+            Some(id) => Self::Linked(id),
+            None => Self::Missing,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaItem {
     pub tmdb_id: i64,
@@ -77,6 +95,8 @@ pub struct MediaItem {
     pub ott_providers: Vec<String>,
     #[serde(default)]
     pub keywords: Option<Vec<String>>,
+    #[serde(default)]
+    pub tvdb_mapping: TvdbMapping,
     pub release_type: String,
     pub trailer_key: Option<String>,
     pub season_count: Option<i64>,

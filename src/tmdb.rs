@@ -1,6 +1,6 @@
 use crate::models::{
     ActingCredit, CastMember, CrewMember, HomelabStatus, MediaCreditsAndKeywords, MediaItem,
-    MediaType,
+    MediaType, TvdbMapping,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -116,11 +116,17 @@ struct TvDetailResponse {
     next_episode_to_air: Option<TvEpisodeObj>,
     #[serde(default)]
     networks: Vec<NetworkObj>,
+    external_ids: Option<TvdbExternalIds>,
     videos: Option<VideosContainer>,
     #[serde(rename = "watch/providers")]
     watch_providers: Option<WatchProvidersContainer>,
     translations: Option<TranslationsContainer>,
     keywords: Option<TmdbKeywords>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TvdbExternalIds {
+    tvdb_id: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,6 +446,28 @@ impl TmdbClient {
                 .then_with(|| a.title.cmp(&b.title))
         });
         Ok(credits)
+    }
+
+    pub async fn get_tvdb_mapping(&self, tmdb_id: i64) -> Result<TvdbMapping> {
+        let url = format!("{}/tv/{tmdb_id}/external_ids", self.base_url);
+        let response = self
+            .client
+            .get(url)
+            .query(&[("api_key", self.api_key.as_str())])
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not verify the TVDB ID with TMDB"))?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Could not verify the TVDB ID with TMDB (HTTP {})",
+                response.status()
+            );
+        }
+        let ids: TvdbExternalIds = response
+            .json()
+            .await
+            .map_err(|_| anyhow::anyhow!("TMDB returned unreadable external IDs"))?;
+        Ok(TvdbMapping::from_external_id(ids.tvdb_id))
     }
 
     pub async fn lookup_person_photo(&self, name: &str) -> Result<Option<String>> {
@@ -791,6 +819,7 @@ impl TmdbClient {
             genres,
             ott_providers,
             keywords,
+            tvdb_mapping: TvdbMapping::Unknown,
             release_type,
             trailer_key,
             season_count: None,
@@ -918,7 +947,7 @@ impl TmdbClient {
                 ("language", "en-IN"),
                 (
                     "append_to_response",
-                    "videos,watch/providers,translations,keywords",
+                    "videos,watch/providers,translations,keywords,external_ids",
                 ),
             ])
             .send()
@@ -934,6 +963,7 @@ impl TmdbClient {
         } else {
             basic.name.clone()
         };
+        let mut tvdb_mapping = TvdbMapping::Unknown;
         let mut season_count = None;
         let mut latest_season_number = None;
         let mut effective_date = basic.first_air_date.clone();
@@ -944,6 +974,9 @@ impl TmdbClient {
             && let Ok(detail) = r.json::<TvDetailResponse>().await
         {
             keywords = detail.keywords.map(TmdbKeywords::into_names);
+            if let Some(ids) = detail.external_ids {
+                tvdb_mapping = TvdbMapping::from_external_id(ids.tvdb_id);
+            }
             // Reject if genres include Soap/Reality/Talk/News
             if detail.genres.iter().any(|g| {
                 let gl = g.name.to_lowercase();
@@ -1065,6 +1098,7 @@ impl TmdbClient {
             genres,
             ott_providers,
             keywords,
+            tvdb_mapping,
             release_type,
             trailer_key,
             season_count,
