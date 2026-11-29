@@ -29,7 +29,7 @@ impl AgentState {
             config.tmdb_base_url.clone(),
             config.max_pages_per_query,
         ));
-        let homelab = Arc::new(HomelabClient::new(config.clone()));
+        let homelab = Arc::new(HomelabClient::new(config.clone(), Arc::clone(&tmdb)));
         Self {
             config,
             db,

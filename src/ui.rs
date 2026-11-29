@@ -433,9 +433,16 @@ pub const INDEX_HTML: &str = concat!(
           ${trashBtn}
         </div>`;
       }
+      if (item.media_type === 'tv' && item.tvdb_mapping === 'missing' &&
+          (st === 'unrequested' || st === 'partially_available')) {
+        return `<div class="flex items-center gap-1.5">
+          <button disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>
+          ${st === 'partially_available' ? trashBtn : ''}
+        </div>`;
+      }
       if (st === 'partially_available') {
         return `<div class="flex items-center gap-1.5">
-          <button onclick="event.stopPropagation(); requestItem(${item.tmdb_id}, '${item.media_type}')" class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/30 transition cursor-pointer truncate">Request Rest</button>
+          <button onclick="event.stopPropagation(); requestItem(this, ${item.tmdb_id}, '${item.media_type}')" class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/30 transition cursor-pointer truncate">Request Rest</button>
           ${trashBtn}
         </div>`;
       }
@@ -445,7 +452,7 @@ pub const INDEX_HTML: &str = concat!(
           ${trashBtn}
         </div>`;
       }
-      return `<button id="req-btn-${item.media_type}-${item.tmdb_id}" onclick="event.stopPropagation(); requestItem(${item.tmdb_id}, '${item.media_type}')" class="w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/30 transition cursor-pointer flex items-center justify-center gap-1">
+      return `<button onclick="event.stopPropagation(); requestItem(this, ${item.tmdb_id}, '${item.media_type}')" class="w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/30 transition cursor-pointer flex items-center justify-center gap-1">
         <svg width="24" height="24" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
         Request
       </button>`;
@@ -551,7 +558,7 @@ pub const INDEX_HTML: &str = concat!(
         return;
       }
 
-      const candidateIds = candidateItems.map(i => i.tmdb_id).join(',');
+      const candidateIds = JSON.stringify(candidateItems.map(i => [i.media_type, i.tmdb_id, i.homelab_status, i.tvdb_mapping]));
       if (candidateIds === heroRenderedIds && document.getElementById('heroCarousel')) {
         heroContainer.classList.remove('hidden');
         return;
@@ -916,12 +923,16 @@ pub const INDEX_HTML: &str = concat!(
       }).join('');
     }
 
-    async function requestItem(tmdbId, mediaType) {
-      const btn = document.getElementById(`req-btn-${mediaType}-${tmdbId}`);
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = 'Requesting...';
-      }
+    const pendingRequests = new Set();
+
+    async function requestItem(button, tmdbId, mediaType) {
+      const key = `${mediaType}:${tmdbId}`;
+      if (pendingRequests.has(key)) return;
+      pendingRequests.add(key);
+      const modalAction = button.closest('#modalAction');
+      const originalLabel = button.innerHTML;
+      button.disabled = true;
+      button.textContent = 'Requesting…';
 
       try {
         const resp = await fetch('/api/request', {
@@ -930,17 +941,20 @@ pub const INDEX_HTML: &str = concat!(
           body: JSON.stringify({ tmdb_id: tmdbId, media_type: mediaType, seasons: 'all' })
         });
         const data = await resp.json();
-        if (!resp.ok || !data.success) {
-          throw new Error(data.message || 'Request failed');
+        const confirmed = resp.ok && data.success;
+        if (confirmed || resp.status === 422) {
+          await fetchCatalog();
+          const item = allItems.find(item => item.tmdb_id === tmdbId && item.media_type === mediaType);
+          if (modalAction?.isConnected && item) modalAction.innerHTML = actionButtonHtml(item);
         }
+        if (!confirmed) throw new Error(data.message || 'Request failed');
         showToast(`✓ ${data.message}`);
-        await fetchCatalog();
       } catch (err) {
         showToast(`✗ ${err.message}`, true);
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = 'Request';
-        }
+      } finally {
+        pendingRequests.delete(key);
+        button.disabled = false;
+        button.innerHTML = originalLabel;
       }
     }
 
@@ -1138,7 +1152,7 @@ pub const INDEX_HTML: &str = concat!(
                 </button>
               ` : ''}
             </div>
-            <div class="w-48">
+            <div id="modalAction" class="w-48">
               ${actionButtonHtml(item)}
             </div>
           </div>

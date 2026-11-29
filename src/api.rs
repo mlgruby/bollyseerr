@@ -1,4 +1,5 @@
 use crate::agent::AgentState;
+use crate::homelab::MissingTvdbId;
 use crate::models::{
     ActingCredit, DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords,
     RequestPayload, RequestResult, SyncStatus,
@@ -116,7 +117,11 @@ async fn request_item_handler(
             (StatusCode::OK, Json(res))
         }
         Err(e) => (
-            StatusCode::BAD_GATEWAY,
+            if e.is::<MissingTvdbId>() {
+                StatusCode::UNPROCESSABLE_ENTITY
+            } else {
+                StatusCode::BAD_GATEWAY
+            },
             Json(RequestResult {
                 success: false,
                 status: HomelabStatus::Unrequested,

@@ -24,6 +24,7 @@ fn sample_item(tmdb_id: i64, media_type: MediaType, title: &str, release_date: &
         genres: vec!["Action".to_string(), "Thriller".to_string()],
         ott_providers: vec!["Netflix".to_string()],
         keywords: None,
+        tvdb_mapping: Default::default(),
         release_type: "Theatrical".to_string(),
         trailer_key: Some("abc123xyz".to_string()),
         season_count: None,
@@ -74,12 +75,16 @@ fn catalog_keywords_backfill_without_losing_existing_titles() {
     }
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute("ALTER TABLE media_items DROP COLUMN keywords_json", [])
+        .execute_batch("ALTER TABLE media_items DROP COLUMN keywords_json; ALTER TABLE media_items DROP COLUMN tvdb_id;")
         .unwrap();
 
     let db = Database::open(path.to_str().unwrap()).unwrap();
     assert_eq!(db.get_all_items().unwrap()[0].title, "Example");
     assert_eq!(db.get_all_items().unwrap()[0].keywords, None);
+    assert_eq!(
+        db.get_all_items().unwrap()[0].tvdb_mapping,
+        Default::default()
+    );
     item.keywords = Some(vec!["period drama".to_string()]);
     db.upsert_item(&item).unwrap();
     item.keywords = None;
@@ -313,4 +318,156 @@ async fn test_homelab_status_sync_and_seerr_request() {
     assert_eq!(m102_after.homelab_status, HomelabStatus::Unrequested);
     assert_eq!(m102_after.radarr_id, None);
     assert_eq!(m102_after.seerr_request_id, None);
+}
+
+fn request_test_config(tmdb: &MockServer, seerr: &MockServer, sonarr: &MockServer) -> Config {
+    Config {
+        tmdb_base_url: tmdb.uri(),
+        tmdb_api_key: "test".to_string(),
+        seerr_url: seerr.uri(),
+        seerr_api_key: Some("test".to_string()),
+        seerr_settings_path: "/nonexistent".to_string(),
+        sonarr_url: sonarr.uri(),
+        sonarr_api_key: Some("test".to_string()),
+        ..Config::from_env()
+    }
+}
+
+#[tokio::test]
+async fn missing_tvdb_mapping_clears_unconfirmed_request_without_submitting() {
+    let sv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/342742/external_ids"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tvdb_id": null})))
+        .expect(1)
+        .mount(&sv)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({})))
+        .expect(0)
+        .mount(&sv)
+        .await;
+    let db = Database::open(":memory:").unwrap();
+    let mut item = sample_item(342742, MediaType::Tv, "Lipistic", "2026-11-20");
+    item.homelab_status = HomelabStatus::Requested;
+    db.upsert_item(&item).unwrap();
+    let state = AgentState::new(request_test_config(&sv, &sv, &sv), db.clone());
+
+    let error = state
+        .homelab
+        .request_media(&db, 342742, MediaType::Tv, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("Missing TVDB ID"));
+    let item = db.get_item(342742, MediaType::Tv).unwrap().unwrap();
+    assert_eq!(item.homelab_status, HomelabStatus::Unrequested);
+    assert_eq!(
+        serde_json::to_value(item).unwrap()["tvdb_mapping"],
+        "missing"
+    );
+}
+
+#[tokio::test]
+async fn seerr_response_without_request_id_does_not_fall_back_or_mark_requested() {
+    let sv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201/external_ids"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tvdb_id": 42})))
+        .mount(&sv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/request"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"status": 2})))
+        .expect(1)
+        .mount(&sv)
+        .await;
+    Mock::given(path("/api/v3/series"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&sv)
+        .await;
+    let db = Database::open(":memory:").unwrap();
+    db.upsert_item(&sample_item(201, MediaType::Tv, "Example", "2026-11-20"))
+        .unwrap();
+    let state = AgentState::new(request_test_config(&sv, &sv, &sv), db.clone());
+    let error = state
+        .homelab
+        .request_media(&db, 201, MediaType::Tv, None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("request ID"));
+    assert_eq!(
+        db.get_item(201, MediaType::Tv)
+            .unwrap()
+            .unwrap()
+            .homelab_status,
+        HomelabStatus::Unrequested
+    );
+}
+
+#[tokio::test]
+async fn sonarr_fallback_selects_the_exact_tvdb_series_after_seerr_rejection() {
+    use wiremock::matchers::{body_partial_json, query_param};
+
+    let sv = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201/external_ids"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tvdb_id": 42})))
+        .mount(&sv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/request"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&sv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/series"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&sv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/series/lookup"))
+        .and(query_param("term", "tvdb:42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"tvdbId": 201, "tmdbId": 99, "title": "Wrong TVDB"},
+            {"tvdbId": 42, "tmdbId": 55, "title": "Conflicting TMDB"},
+            {"tvdbId": 42, "tmdbId": 201, "title": "Correct"}
+        ])))
+        .expect(1)
+        .mount(&sv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/rootfolder"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"path": "/tv"}])))
+        .mount(&sv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v3/qualityprofile"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 1}])))
+        .mount(&sv)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/v3/series"))
+        .and(body_partial_json(
+            json!({"tvdbId": 42, "tmdbId": 201, "title": "Correct"}),
+        ))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 77})))
+        .expect(1)
+        .mount(&sv)
+        .await;
+
+    let db = Database::open(":memory:").unwrap();
+    db.upsert_item(&sample_item(201, MediaType::Tv, "Correct", "2026-11-20"))
+        .unwrap();
+    let state = AgentState::new(request_test_config(&sv, &sv, &sv), db.clone());
+    let result = state
+        .homelab
+        .request_media(&db, 201, MediaType::Tv, None)
+        .await
+        .unwrap();
+    assert_eq!(result.via, "sonarr");
+    let item = db.get_item(201, MediaType::Tv).unwrap().unwrap();
+    assert_eq!(item.sonarr_id, Some(77));
+    assert_eq!(item.seerr_request_id, None);
+    assert_eq!(item.homelab_status, HomelabStatus::Monitored);
 }
