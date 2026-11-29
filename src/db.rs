@@ -67,8 +67,9 @@ impl Database {
     }
 
     fn migrate(&self) -> Result<()> {
-        let conn = self.conn.lock().expect("db mutex poisoned");
-        conn.execute_batch(
+        let mut conn = self.conn.lock().expect("db mutex poisoned");
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS media_items (
                 tmdb_id INTEGER NOT NULL,
                 media_type TEXT NOT NULL,
@@ -94,6 +95,7 @@ impl Database {
                 sonarr_id INTEGER,
                 seerr_request_id INTEGER,
                 updated_at TEXT NOT NULL,
+                keywords_json TEXT,
                 PRIMARY KEY (tmdb_id, media_type)
             );
 
@@ -114,6 +116,15 @@ impl Database {
                 PRIMARY KEY (tmdb_id, media_type)
             );",
         )?;
+        let has_keywords: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('media_items') WHERE name = 'keywords_json')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_keywords {
+            tx.execute("ALTER TABLE media_items ADD COLUMN keywords_json TEXT", [])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -141,6 +152,11 @@ impl Database {
         let genres_json = serde_json::to_string(&item.genres).unwrap_or_else(|_| "[]".to_string());
         let ott_json =
             serde_json::to_string(&item.ott_providers).unwrap_or_else(|_| "[]".to_string());
+        let keywords_json = item
+            .keywords
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let now = Utc::now().to_rfc3339();
 
         let mut stmt = conn.prepare_cached(
@@ -149,13 +165,13 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15,
                 ?16, ?17, ?18, ?19,
-                ?20, ?21, ?22, ?23, ?24
+                ?20, ?21, ?22, ?23, ?24, ?25
             )
             ON CONFLICT(tmdb_id, media_type) DO UPDATE SET
                 title = excluded.title,
@@ -171,6 +187,7 @@ impl Database {
                 popularity = excluded.popularity,
                 genres_json = CASE WHEN excluded.genres_json != '[]' THEN excluded.genres_json ELSE media_items.genres_json END,
                 ott_providers_json = CASE WHEN excluded.ott_providers_json != '[]' THEN excluded.ott_providers_json ELSE media_items.ott_providers_json END,
+                keywords_json = COALESCE(excluded.keywords_json, media_items.keywords_json),
                 release_type = excluded.release_type,
                 trailer_key = COALESCE(excluded.trailer_key, media_items.trailer_key),
                 season_count = COALESCE(excluded.season_count, media_items.season_count),
@@ -203,6 +220,7 @@ impl Database {
             item.sonarr_id,
             item.seerr_request_id,
             now,
+            keywords_json,
         ])?;
         Ok(())
     }
@@ -283,7 +301,7 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
              FROM media_items
              ORDER BY release_date DESC, popularity DESC",
         )?;
@@ -304,7 +322,7 @@ impl Database {
                 is_hindi_dub, overview, poster_path, backdrop_path, release_date,
                 vote_average, vote_count, popularity, genres_json, ott_providers_json,
                 release_type, trailer_key, season_count, latest_season_number,
-                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at
+                homelab_status, radarr_id, sonarr_id, seerr_request_id, updated_at, keywords_json
              FROM media_items
              WHERE tmdb_id = ?1 AND media_type = ?2",
         )?;
@@ -320,6 +338,7 @@ impl Database {
         let genres_str: String = row.get(13)?;
         let ott_str: String = row.get(14)?;
         let status_str: String = row.get(19)?;
+        let keywords_json: Option<String> = row.get(24)?;
 
         Ok(MediaItem {
             tmdb_id: row.get(0)?,
@@ -337,6 +356,7 @@ impl Database {
             popularity: row.get(12)?,
             genres: serde_json::from_str(&genres_str).unwrap_or_default(),
             ott_providers: serde_json::from_str(&ott_str).unwrap_or_default(),
+            keywords: keywords_json.and_then(|value| serde_json::from_str(&value).ok()),
             release_type: row.get(15)?,
             trailer_key: row.get(16)?,
             season_count: row.get(17)?,

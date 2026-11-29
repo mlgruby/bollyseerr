@@ -23,6 +23,7 @@ fn sample_item(tmdb_id: i64, media_type: MediaType, title: &str, release_date: &
         popularity: 45.0,
         genres: vec!["Action".to_string(), "Thriller".to_string()],
         ott_providers: vec!["Netflix".to_string()],
+        keywords: None,
         release_type: "Theatrical".to_string(),
         trailer_key: Some("abc123xyz".to_string()),
         season_count: None,
@@ -60,6 +61,108 @@ fn test_90_day_pruning_and_upsert() {
     assert!(remaining.iter().any(|i| i.tmdb_id == 102));
     assert!(remaining.iter().any(|i| i.tmdb_id == 201));
     assert!(!remaining.iter().any(|i| i.tmdb_id == 101));
+}
+
+#[test]
+fn catalog_keywords_backfill_without_losing_existing_titles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let mut item = sample_item(201, MediaType::Tv, "Example", "2026-11-20");
+    {
+        let db = Database::open(path.to_str().unwrap()).unwrap();
+        db.upsert_item(&item).unwrap();
+    }
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("ALTER TABLE media_items DROP COLUMN keywords_json", [])
+        .unwrap();
+
+    let db = Database::open(path.to_str().unwrap()).unwrap();
+    assert_eq!(db.get_all_items().unwrap()[0].title, "Example");
+    assert_eq!(db.get_all_items().unwrap()[0].keywords, None);
+    item.keywords = Some(vec!["period drama".to_string()]);
+    db.upsert_item(&item).unwrap();
+    item.keywords = None;
+    db.upsert_item(&item).unwrap();
+    let catalog: serde_json::Value =
+        serde_json::from_str(&db.get_all_items_json().unwrap()).unwrap();
+    assert_eq!(catalog[0]["keywords"], json!(["period drama"]));
+}
+
+#[tokio::test]
+async fn cast_lookup_refreshes_legacy_details_and_returns_acting_credits() {
+    let tmdb = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tv/201"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "credits": {"cast": [{"id": 42, "name": "Actor", "character": "Lead"}]},
+            "keywords": {"results": [{"name": "period drama"}]}
+        })))
+        .expect(1)
+        .mount(&tmdb)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/person/42/combined_credits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "cast": [
+                {"id": 201, "media_type": "movie", "title": "Earlier Film", "release_date": "2019-04-01"},
+                {"id": 201, "media_type": "tv", "name": "Example", "first_air_date": "2026-11-20"},
+                {"id": 201, "media_type": "tv", "name": "Example", "first_air_date": "2026-11-20"}
+            ],
+            "crew": [{"id": 987, "media_type": "movie", "title": "Crew Only"}]
+        })))
+        .expect(1)
+        .mount(&tmdb)
+        .await;
+
+    let db = Database::open(":memory:").unwrap();
+    let stored = serde_json::from_value(json!({
+        "cast": [{"name": "Actor", "character": "Lead", "profile_path": null}],
+        "crew": [],
+        "keywords": []
+    }))
+    .unwrap();
+    db.save_media_details("tv", 201, &stored).unwrap();
+    let config = Config {
+        tmdb_api_key: "test".to_string(),
+        tmdb_base_url: tmdb.uri(),
+        ..Config::from_env()
+    };
+    let app = bollyseerr::api::build_router(AgentState::new(config, db.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let details: serde_json::Value = reqwest::get(format!("{base}/api/details/tv/201"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(details["cast"][0]["person_id"], 42);
+    assert_eq!(details["keywords"], json!(["period drama"]));
+    assert_eq!(
+        db.get_media_details("tv", 201).unwrap().unwrap().cast[0].person_id,
+        Some(42)
+    );
+    let credits: serde_json::Value = reqwest::get(format!("{base}/api/people/42/credits"))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        credits,
+        json!([
+            {"tmdb_id": 201, "media_type": "tv", "title": "Example", "release_date": "2026-11-20"},
+            {"tmdb_id": 201, "media_type": "movie", "title": "Earlier Film", "release_date": "2019-04-01"}
+        ])
+    );
+    server.abort();
 }
 
 #[tokio::test]

@@ -138,16 +138,11 @@ pub const INDEX_HTML: &str = concat!(
           <option value="dub">Pan-India (Hindi Dub)</option>
         </select>
 
-        <select id="ottFilter" onchange="renderGrid()" class="bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500 cursor-pointer">
+        <select id="ottFilter" aria-label="Platform" onchange="renderGrid()" class="max-w-full bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500 cursor-pointer">
           <option value="all">All Platforms / Theatrical</option>
           <option value="theatrical">🎬 Theatrical Only</option>
           <option value="ott">📺 All OTT Platforms</option>
-          <option value="Netflix">Netflix</option>
-          <option value="Prime Video">Prime Video</option>
-          <option value="JioHotstar">JioHotstar</option>
-          <option value="SonyLIV">SonyLIV</option>
-          <option value="ZEE5">ZEE5</option>
-          <option value="JioCinema">JioCinema</option>
+          <optgroup id="ottProviders" label="Platforms" hidden></optgroup>
         </select>
 
         <select id="sortFilter" onchange="renderGrid()" class="bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500">
@@ -302,7 +297,7 @@ pub const INDEX_HTML: &str = concat!(
       if (/apple/i.test(p)) {
         return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-zinc-800 text-zinc-200 border border-zinc-600 shadow-sm"> Apple TV+</span>`;
       }
-      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-gray-800/90 text-gray-300 border border-gray-700/60">📺 ${p}</span>`;
+      return `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-gray-800/90 text-gray-300 border border-gray-700/60">📺 ${escapeHtml(p)}</span>`;
     }
 
     function setWindowFilter(w) {
@@ -341,12 +336,28 @@ pub const INDEX_HTML: &str = concat!(
         ]);
         allItems = await itemsResp.json();
         syncMeta = await statusResp.json();
+        updatePlatformFilter();
         updateHeaderCounts();
         renderHeroSpotlight();
         renderGrid();
       } catch (e) {
         console.error('Failed to load catalog:', e);
       }
+    }
+
+    function updatePlatformFilter() {
+      const select = document.getElementById('ottFilter');
+      const group = document.getElementById('ottProviders');
+      const providers = [...new Set(allItems.flatMap(item => item.ott_providers || []).filter(Boolean))]
+        .sort((a, b) => a.localeCompare(b));
+      if (providers.length === group.children.length &&
+          providers.every((provider, index) => group.children[index].text === provider)) return;
+
+      const selected = select.value;
+      group.replaceChildren(...providers.map(provider => new Option(provider, `provider:${provider}`)));
+      group.hidden = providers.length === 0;
+      select.value = selected;
+      if (select.selectedIndex === -1) select.value = 'all';
     }
 
     function updateHeaderCounts() {
@@ -669,21 +680,90 @@ pub const INDEX_HTML: &str = concat!(
       const initial = (name || 'A').trim().charAt(0).toUpperCase();
       return `
         <div class="w-full h-full flex items-center justify-center bg-indigo-950 text-indigo-300 font-bold text-base select-none">
-          ${initial}
+          ${escapeHtml(initial)}
         </div>
       `;
     }
 
-    function filterByActor(actorName) {
-      closeModal();
-      const searchInput = document.getElementById('searchInput');
-      if (searchInput) {
-        searchInput.value = actorName;
-        renderHeroSpotlight();
-        renderGrid();
-        searchInput.focus();
-        showToast(`🔍 Showing titles starring "${actorName}"`);
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, char => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      }[char]));
+    }
+
+    function showRelatedTitles(title, source, item) {
+      const content = document.getElementById('modalContent');
+      content.innerHTML = `
+        <div class="p-5 space-y-4">
+          <div class="flex items-center justify-between gap-3">
+            <button type="button" class="px-3 py-2 rounded-xl text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 cursor-pointer" data-back>← Back to title</button>
+            <button type="button" onclick="closeModal()" aria-label="Close" class="w-8 h-8 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-200 cursor-pointer">✕</button>
+          </div>
+          <div>
+            <h2 class="text-xl font-extrabold text-white">${escapeHtml(title)}</h2>
+            <p class="text-xs text-gray-400 mt-1">${source}</p>
+          </div>
+          <p class="text-sm text-gray-300" role="status"></p>
+          <ul class="divide-y divide-gray-800"></ul>
+        </div>
+      `;
+      const back = content.querySelector('[data-back]');
+      back.addEventListener('click', () => openModal(item.tmdb_id, item.media_type));
+      content.parentElement.scrollTop = 0;
+      back.focus();
+      return { status: content.querySelector('[role="status"]'), list: content.querySelector('ul') };
+    }
+
+    function renderRelatedTitles(view, titles, emptyMessage) {
+      view.status.textContent = titles.length
+        ? `${titles.length} ${titles.length === 1 ? 'title' : 'titles'}`
+        : emptyMessage;
+      for (const title of titles) {
+        const entry = document.createElement('li');
+        const itemInCatalog = allItems.some(item =>
+          item.tmdb_id === title.tmdb_id && item.media_type === title.media_type
+        );
+        const link = document.createElement(itemInCatalog ? 'button' : 'a');
+        link.className = 'block w-full py-2 text-left text-sm font-semibold text-gray-200 hover:text-indigo-300 cursor-pointer';
+        const type = title.media_type === 'tv' ? 'Series' : 'Movie';
+        const year = title.release_date?.slice(0, 4);
+        link.textContent = `${title.title} · ${type}${year ? ` · ${year}` : ''}${itemInCatalog ? '' : ' · TMDB ↗'}`;
+        if (itemInCatalog) {
+          link.type = 'button';
+          link.addEventListener('click', () => openModal(title.tmdb_id, title.media_type));
+        } else {
+          link.href = `https://www.themoviedb.org/${title.media_type}/${title.tmdb_id}`;
+          link.target = '_blank';
+          link.rel = 'noopener';
+        }
+        entry.append(link);
+        view.list.append(entry);
       }
+    }
+
+    async function showActorTitles(actor, item) {
+      const view = showRelatedTitles(actor.name, 'Acting credits on TMDB', item);
+      view.status.textContent = 'Loading acting credits…';
+      try {
+        const response = await fetch(`/api/people/${actor.person_id}/credits`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const credits = await response.json();
+        if (view.status.isConnected) renderRelatedTitles(view, credits, 'No acting credits found on TMDB.');
+      } catch {
+        if (view.status.isConnected) view.status.textContent = 'Could not load acting credits. Go back and select the cast member to try again.';
+      }
+    }
+
+    function showTaggedTitles(tag, field, item) {
+      const view = showRelatedTitles(tag, 'Matches in the BollySeerr catalog', item);
+      const key = tag.trim().toLowerCase();
+      const matches = allItems.filter(entry =>
+        (entry[field] || []).some(value => value.trim().toLowerCase() === key)
+      );
+      if (field === 'keywords' && !matches.some(entry => entry.tmdb_id === item.tmdb_id && entry.media_type === item.media_type)) {
+        matches.push(item);
+      }
+      renderRelatedTitles(view, matches, 'No matching titles in the catalog.');
     }
 
     function renderGrid() {
@@ -708,7 +788,7 @@ pub const INDEX_HTML: &str = concat!(
         if (langMode === 'dub' && !item.is_hindi_dub) return false;
         if (ottMode === 'theatrical' && (item.media_type !== 'movie' || isItemOnOtt(item))) return false;
         if (ottMode === 'ott' && !isItemOnOtt(item)) return false;
-        if (ottMode !== 'all' && ottMode !== 'theatrical' && ottMode !== 'ott' && !(item.ott_providers || []).includes(ottMode)) return false;
+        if (ottMode.startsWith('provider:') && !(item.ott_providers || []).includes(ottMode.slice('provider:'.length))) return false;
 
         if (q) {
           const hay = `${item.title} ${item.original_title} ${(item.genres || []).join(' ')} ${(item.ott_providers || []).join(' ')} ${item.overview || ''}`.toLowerCase();
@@ -993,8 +1073,8 @@ pub const INDEX_HTML: &str = concat!(
 
         <div class="p-5 space-y-4">
           <div class="flex flex-wrap gap-1.5">
-            ${(item.genres || []).map(g => `<span class="px-2.5 py-0.5 rounded-full text-xs bg-gray-800 text-gray-300 border border-gray-700">${g}</span>`).join('')}
-            ${(item.ott_providers || []).map(p => getOttBrandBadge(p)).join(' ')}
+            ${(item.genres || []).map(g => `<button type="button" data-tag-field="genres" data-tag="${escapeHtml(g)}" class="px-2.5 py-0.5 rounded-full text-xs bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 cursor-pointer">${escapeHtml(g)}</button>`).join('')}
+            ${(item.ott_providers || []).map(p => `<button type="button" data-tag-field="ott_providers" data-tag="${escapeHtml(p)}" class="rounded-md cursor-pointer hover:brightness-125">${getOttBrandBadge(p)}</button>`).join(' ')}
           </div>
           <p class="text-sm text-gray-300 leading-relaxed">${item.overview || 'No synopsis available yet on TMDB.'}</p>
 
@@ -1065,19 +1145,24 @@ pub const INDEX_HTML: &str = concat!(
         </div>
       `;
       modal.classList.remove('hidden');
+      content.parentElement.scrollTop = 0;
+      content.querySelectorAll('[data-tag-field]').forEach(button => {
+        button.addEventListener('click', () => showTaggedTitles(button.dataset.tag, button.dataset.tagField, item));
+      });
 
       if (autoPlayTrailer && item.trailer_key) {
         setTimeout(() => playTrailerInModal(item.trailer_key), 100);
       }
 
       // Fetch Cast, Crew and Tags asynchronously
+      const castList = content.querySelector('#modalCastList');
       fetch(`/api/details/${item.media_type}/${item.tmdb_id}`)
         .then(r => {
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           return r.json();
         })
         .then(details => {
-          if (!details) return;
+          if (!details || !castList.isConnected || modal.classList.contains('hidden')) return;
 
           // Crew
           const crewList = document.getElementById('modalCrewList');
@@ -1096,25 +1181,29 @@ pub const INDEX_HTML: &str = concat!(
           }
 
           // Cast
-          const castList = document.getElementById('modalCastList');
           const castSec = document.getElementById('modalCastSection');
           if (details.cast && details.cast.length > 0) {
             if (castList && castSec) {
               castList.innerHTML = details.cast.map(c => {
-                const safeName = (c.name || 'Actor').replace(/'/g, "\\'").replace(/"/g, '&quot;');
                 const photo = c.profile_path
-                  ? `<img src="https://image.tmdb.org/t/p/w185${c.profile_path}" alt="${safeName}" class="w-full h-full object-cover" onerror="this.outerHTML = getActorFallbackAvatar('${safeName}')" />`
+                  ? `<img src="https://image.tmdb.org/t/p/w185${escapeHtml(c.profile_path)}" alt="" class="w-full h-full object-cover" />`
                   : getActorFallbackAvatar(c.name);
                 return `
-                  <div onclick="filterByActor('${safeName}')" class="flex-shrink-0 w-24 flex flex-col items-center text-center cursor-pointer group/actor transition hover:scale-105" title="Filter titles starring ${safeName}">
+                  <button type="button" ${c.person_id ? '' : 'disabled'} class="flex-shrink-0 w-24 flex flex-col items-center text-center enabled:cursor-pointer group/actor transition enabled:hover:scale-105" title="${c.person_id ? 'View acting credits' : 'Acting credits unavailable'}">
                     <div class="w-14 h-14 rounded-full overflow-hidden bg-gray-800 border border-gray-700/80 mb-1.5 shadow-sm group-hover/actor:border-indigo-500 transition">
                       ${photo}
                     </div>
-                    <span class="text-[11px] font-semibold text-gray-200 line-clamp-2 leading-tight w-full group-hover/actor:text-indigo-300 transition">${c.name}</span>
-                    <span class="text-[10px] text-gray-400 line-clamp-2 leading-tight w-full mt-0.5">${c.character}</span>
-                  </div>
+                    <span class="text-[11px] font-semibold text-gray-200 line-clamp-2 leading-tight w-full group-hover/actor:text-indigo-300 transition">${escapeHtml(c.name)}</span>
+                    <span class="text-[10px] text-gray-400 line-clamp-2 leading-tight w-full mt-0.5">${escapeHtml(c.character)}</span>
+                  </button>
                 `;
               }).join('');
+              [...castList.children].forEach((button, index) => {
+                const actor = details.cast[index];
+                button.addEventListener('click', () => showActorTitles(actor, item));
+                const image = button.querySelector('img');
+                image?.addEventListener('error', () => { image.outerHTML = getActorFallbackAvatar(actor.name); });
+              });
               castSec.classList.remove('hidden');
             }
           } else if (castSec) {
@@ -1127,18 +1216,19 @@ pub const INDEX_HTML: &str = concat!(
             const tagSec = document.getElementById('modalTagsSection');
             if (tagList && tagSec) {
               tagList.innerHTML = details.keywords.map(kw =>
-                `<span onclick="closeModal(); document.getElementById('searchInput').value='${kw}'; renderGrid();" class="px-2 py-0.5 rounded-md bg-gray-800/80 hover:bg-indigo-950/80 hover:text-indigo-300 hover:border-indigo-600/50 text-gray-300 text-[11px] border border-gray-700/50 transition cursor-pointer">#${kw}</span>`
+                `<button type="button" class="px-2 py-0.5 rounded-md bg-gray-800/80 hover:bg-indigo-950/80 hover:text-indigo-300 hover:border-indigo-600/50 text-gray-300 text-[11px] border border-gray-700/50 transition cursor-pointer">#${escapeHtml(kw)}</button>`
               ).join('');
+              [...tagList.children].forEach((button, index) => {
+                button.addEventListener('click', () => showTaggedTitles(details.keywords[index], 'keywords', item));
+              });
               tagSec.classList.remove('hidden');
             }
           }
         })
         .catch(e => {
           console.warn('Details fetch error:', e);
-          const castList = document.getElementById('modalCastList');
-          if (castList) {
-            castList.innerHTML = `<span class="text-xs text-gray-400 py-1">Cast details currently unavailable from TMDB</span>`;
-          }
+          if (!castList.isConnected || modal.classList.contains('hidden')) return;
+          castList.innerHTML = `<span class="text-xs text-gray-400 py-1">Cast details currently unavailable from TMDB</span>`;
           const crewSec = document.getElementById('modalCrewSection');
           if (crewSec) {
             crewSec.classList.add('hidden');

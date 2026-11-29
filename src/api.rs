@@ -1,7 +1,7 @@
 use crate::agent::AgentState;
 use crate::models::{
-    DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords, RequestPayload,
-    RequestResult, SyncStatus,
+    ActingCredit, DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords,
+    RequestPayload, RequestResult, SyncStatus,
 };
 use crate::ui::INDEX_HTML;
 use axum::extract::{Path, State};
@@ -24,6 +24,7 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/api/status", get(sync_status_handler))
         .route("/api/items", get(list_items_handler))
         .route("/api/details/{media_type}/{id}", get(item_details_handler))
+        .route("/api/people/{id}/credits", get(person_credits_handler))
         .route("/api/request", post(request_item_handler))
         .route(
             "/api/delete",
@@ -182,10 +183,13 @@ async fn item_details_handler(
         }
     }
 
-    if let Ok(Some(details)) = state.db.get_media_details(&media_type, id) {
+    let stored = state.db.get_media_details(&media_type, id).ok().flatten();
+    if let Some(details) = stored.as_ref()
+        && details.cast.iter().all(|member| member.person_id.is_some())
+    {
         let mut cache = state.details_cache.write().await;
         cache.insert(key, details.clone());
-        return Ok(Json(details));
+        return Ok(Json(details.clone()));
     }
 
     match state.tmdb.get_credits_and_keywords(&media_type, id).await {
@@ -195,6 +199,29 @@ async fn item_details_handler(
             cache.insert(key, details.clone());
             Ok(Json(details))
         }
-        Err(e) => Err((StatusCode::BAD_GATEWAY, e.to_string())),
+        Err(_) => stored.map(Json).ok_or((
+            StatusCode::BAD_GATEWAY,
+            "Could not load title details from TMDB".to_string(),
+        )),
     }
+}
+
+async fn person_credits_handler(
+    State(state): State<AgentState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<ActingCredit>>, (StatusCode, &'static str)> {
+    if id <= 0 {
+        return Err((StatusCode::BAD_REQUEST, "Invalid TMDB person ID"));
+    }
+    state
+        .tmdb
+        .get_acting_credits(id)
+        .await
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_GATEWAY,
+                "Could not load acting credits from TMDB",
+            )
+        })
 }
