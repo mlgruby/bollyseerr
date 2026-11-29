@@ -1,5 +1,6 @@
 use crate::models::{
-    CastMember, CrewMember, HomelabStatus, MediaCreditsAndKeywords, MediaItem, MediaType,
+    ActingCredit, CastMember, CrewMember, HomelabStatus, MediaCreditsAndKeywords, MediaItem,
+    MediaType,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -95,6 +96,7 @@ struct MovieDetailResponse {
     watch_providers: Option<WatchProvidersContainer>,
     translations: Option<TranslationsContainer>,
     release_dates: Option<ReleaseDatesContainer>,
+    keywords: Option<TmdbKeywords>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +120,7 @@ struct TvDetailResponse {
     #[serde(rename = "watch/providers")]
     watch_providers: Option<WatchProvidersContainer>,
     translations: Option<TranslationsContainer>,
+    keywords: Option<TmdbKeywords>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,7 +219,45 @@ struct ReleaseDateEntry {
 #[derive(Debug, Deserialize)]
 struct TmdbCreditsKeywordsResponse {
     credits: Option<TmdbCreditsContainer>,
-    keywords: Option<serde_json::Value>,
+    keywords: Option<TmdbKeywords>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbKeywords {
+    #[serde(alias = "results")]
+    keywords: Vec<TmdbKeyword>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TmdbKeyword {
+    name: String,
+}
+
+impl TmdbKeywords {
+    fn into_names(self) -> Vec<String> {
+        self.keywords
+            .into_iter()
+            .map(|keyword| keyword.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct TmdbPersonCredits {
+    cast: Vec<TmdbActingCredit>,
+}
+
+#[derive(Deserialize)]
+struct TmdbActingCredit {
+    id: i64,
+    media_type: String,
+    title: Option<String>,
+    original_title: Option<String>,
+    name: Option<String>,
+    original_name: Option<String>,
+    release_date: Option<String>,
+    first_air_date: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -229,6 +270,7 @@ struct TmdbCreditsContainer {
 
 #[derive(Debug, Deserialize)]
 struct TmdbCastEntry {
+    id: Option<i64>,
     #[serde(default)]
     name: String,
     #[serde(default)]
@@ -293,12 +335,11 @@ impl TmdbClient {
 
         let mut cast = Vec::new();
         let mut crew = Vec::new();
-        let mut keywords = Vec::new();
-
         if let Some(c) = data.credits {
             for entry in c.cast.into_iter().take(12) {
                 if !entry.name.trim().is_empty() {
                     cast.push(CastMember {
+                        person_id: entry.id.filter(|id| *id > 0),
                         name: entry.name,
                         character: entry.character,
                         profile_path: entry.profile_path,
@@ -334,31 +375,71 @@ impl TmdbClient {
             }
         }
 
-        if let Some(kw_val) = data.keywords {
-            let list_opt = kw_val
-                .get("keywords")
-                .or_else(|| kw_val.get("results"))
-                .and_then(|v| v.as_array());
-
-            if let Some(list) = list_opt {
-                for item in list.iter().take(10) {
-                    if let Some(name) = item
-                        .get("name")
-                        .and_then(|n| n.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        keywords.push(name.to_string());
-                    }
-                }
-            }
-        }
+        let mut keywords = data
+            .keywords
+            .map(TmdbKeywords::into_names)
+            .unwrap_or_default();
+        keywords.truncate(10);
 
         Ok(MediaCreditsAndKeywords {
             cast,
             crew,
             keywords,
         })
+    }
+
+    pub async fn get_acting_credits(&self, person_id: i64) -> Result<Vec<ActingCredit>> {
+        let url = format!("{}/person/{person_id}/combined_credits", self.base_url);
+        let response: TmdbPersonCredits = self
+            .client
+            .get(url)
+            .query(&[("api_key", self.api_key.as_str()), ("language", "en-IN")])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+
+        let mut seen = HashSet::new();
+        let mut credits: Vec<_> = response
+            .cast
+            .into_iter()
+            .filter_map(|credit| {
+                let (media_type, title, original_title, release_date) =
+                    match credit.media_type.as_str() {
+                        "movie" => (
+                            MediaType::Movie,
+                            credit.title,
+                            credit.original_title,
+                            credit.release_date,
+                        ),
+                        "tv" => (
+                            MediaType::Tv,
+                            credit.name,
+                            credit.original_name,
+                            credit.first_air_date,
+                        ),
+                        _ => return None,
+                    };
+                let title = title
+                    .into_iter()
+                    .chain(original_title)
+                    .find(|title| !title.trim().is_empty())?;
+                seen.insert((media_type.as_str(), credit.id))
+                    .then_some(ActingCredit {
+                        tmdb_id: credit.id,
+                        media_type,
+                        title,
+                        release_date: release_date.filter(|date| !date.is_empty()),
+                    })
+            })
+            .collect();
+        credits.sort_by(|a, b| {
+            b.release_date
+                .cmp(&a.release_date)
+                .then_with(|| a.title.cmp(&b.title))
+        });
+        Ok(credits)
     }
 
     pub async fn lookup_person_photo(&self, name: &str) -> Result<Option<String>> {
@@ -601,7 +682,7 @@ impl TmdbClient {
                 ("language", "en-IN"),
                 (
                     "append_to_response",
-                    "videos,watch/providers,translations,release_dates",
+                    "videos,watch/providers,translations,release_dates,keywords",
                 ),
             ])
             .send()
@@ -609,6 +690,7 @@ impl TmdbClient {
 
         let mut genres = map_genre_ids(&basic.genre_ids);
         let mut ott_providers = Vec::new();
+        let mut keywords = None;
         let mut release_type = "Theatrical".to_string();
         let mut trailer_key = None;
         let mut overview = basic.overview.clone();
@@ -623,6 +705,7 @@ impl TmdbClient {
             && r.status().is_success()
             && let Ok(detail) = r.json::<MovieDetailResponse>().await
         {
+            keywords = detail.keywords.map(TmdbKeywords::into_names);
             if !detail.title.is_empty() {
                 title = detail.title;
             }
@@ -707,6 +790,7 @@ impl TmdbClient {
             popularity: basic.popularity,
             genres,
             ott_providers,
+            keywords,
             release_type,
             trailer_key,
             season_count: None,
@@ -832,13 +916,17 @@ impl TmdbClient {
             .query(&[
                 ("api_key", self.api_key.as_str()),
                 ("language", "en-IN"),
-                ("append_to_response", "videos,watch/providers,translations"),
+                (
+                    "append_to_response",
+                    "videos,watch/providers,translations,keywords",
+                ),
             ])
             .send()
             .await;
 
         let mut genres = map_genre_ids(&basic.genre_ids);
         let mut ott_providers = Vec::new();
+        let mut keywords = None;
         let mut trailer_key = None;
         let mut overview = basic.overview.clone();
         let mut title = if basic.name.is_empty() {
@@ -855,6 +943,7 @@ impl TmdbClient {
             && r.status().is_success()
             && let Ok(detail) = r.json::<TvDetailResponse>().await
         {
+            keywords = detail.keywords.map(TmdbKeywords::into_names);
             // Reject if genres include Soap/Reality/Talk/News
             if detail.genres.iter().any(|g| {
                 let gl = g.name.to_lowercase();
@@ -975,6 +1064,7 @@ impl TmdbClient {
             popularity: basic.popularity,
             genres,
             ott_providers,
+            keywords,
             release_type,
             trailer_key,
             season_count,

@@ -75,6 +75,8 @@ pub struct MediaItem {
     pub popularity: f64,
     pub genres: Vec<String>,
     pub ott_providers: Vec<String>,
+    #[serde(default)]
+    pub keywords: Option<Vec<String>>,
     pub release_type: String,
     pub trailer_key: Option<String>,
     pub season_count: Option<i64>,
@@ -139,9 +141,19 @@ pub struct MediaCreditsAndKeywords {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CastMember {
+    #[serde(default)]
+    pub person_id: Option<i64>,
     pub name: String,
     pub character: String,
     pub profile_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ActingCredit {
+    pub tmdb_id: i64,
+    pub media_type: MediaType,
+    pub title: String,
+    pub release_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
