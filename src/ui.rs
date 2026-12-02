@@ -99,7 +99,7 @@ pub const INDEX_HTML: &str = concat!(
       <!-- Window Tabs -->
       <div class="flex flex-wrap items-center gap-1.5 bg-gray-900/90 p-1 rounded-xl border border-gray-800">
         <button onclick="setWindowFilter('released')" id="tab-released" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">
-          Released (Last 5M) <span id="count-released" class="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-gray-800 text-gray-300">0</span>
+          Recent Releases <span id="count-released" class="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-gray-800 text-gray-300">0</span>
         </button>
         <button onclick="setWindowFilter('in_theaters')" id="tab-in_theaters" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">
           🎬 In Theaters <span id="count-in_theaters" class="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-gray-800 text-gray-300">0</span>
@@ -118,6 +118,10 @@ pub const INDEX_HTML: &str = concat!(
         </button>
         <button onclick="setWindowFilter('library')" id="tab-library" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">
           Requested / Library <span id="count-library" class="ml-1 px-1.5 py-0.2 rounded-full text-[10px] bg-gray-800 text-gray-300">0</span>
+        </button>
+        <button type="button" onclick="setWindowFilter('watchlist')" id="tab-watchlist" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">
+          Watchlist <span id="count-watchlist" class="ml-1 px-1.5 rounded-full text-[10px] bg-gray-800 text-gray-300">0</span>
+          <span id="watchlistUnread" class="hidden ml-1 px-1.5 rounded-full text-[10px] bg-amber-500/20 text-amber-200" aria-live="polite"></span>
         </button>
         <button onclick="setWindowFilter('all')" id="tab-all" class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer">
           All
@@ -225,6 +229,10 @@ pub const INDEX_HTML: &str = concat!(
 
   <script>
     let allItems = [];
+    let watchlist = new Map();
+    let catalogFetchId = 0;
+    const watchlistPending = new Set();
+    const itemKey = (type, id) => `${type}:${id}`;
     let syncMeta = {};
     let currentWindow = 'released';
     let currentType = 'all';
@@ -302,7 +310,7 @@ pub const INDEX_HTML: &str = concat!(
 
     function setWindowFilter(w) {
       currentWindow = w;
-      ['released', 'in_theaters', 'on_ott', 'upcoming', 'upcoming_theaters', 'upcoming_ott', 'library', 'all'].forEach(k => {
+      ['released', 'in_theaters', 'on_ott', 'upcoming', 'upcoming_theaters', 'upcoming_ott', 'library', 'watchlist', 'all'].forEach(k => {
         const el = document.getElementById(`tab-${k}`);
         if (!el) return;
         if (k === w) {
@@ -329,17 +337,22 @@ pub const INDEX_HTML: &str = concat!(
     }
 
     async function fetchCatalog() {
+      const id = ++catalogFetchId;
       try {
-        const [itemsResp, statusResp] = await Promise.all([
-          fetch('/api/items'),
-          fetch('/api/status')
+        const responses = await Promise.all([
+          fetch('/api/items'), fetch('/api/status'), fetch('/api/watchlist')
         ]);
-        allItems = await itemsResp.json();
-        syncMeta = await statusResp.json();
+        if (responses.some(response => !response.ok)) throw new Error('Catalog request failed');
+        const [items, status, saved] = await Promise.all(responses.map(response => response.json()));
+        if (id !== catalogFetchId) return;
+        allItems = items;
+        syncMeta = status;
+        watchlist = new Map(saved.map(entry => [itemKey(entry.media_type, entry.tmdb_id), entry]));
         updatePlatformFilter();
         updateHeaderCounts();
         renderHeroSpotlight();
         renderGrid();
+        updateModalWatchlist();
       } catch (e) {
         console.error('Failed to load catalog:', e);
       }
@@ -360,8 +373,12 @@ pub const INDEX_HTML: &str = concat!(
       if (select.selectedIndex === -1) select.value = 'all';
     }
 
+    function inReleaseWindow(item) {
+      return !syncMeta.release_cutoff || item.release_date >= syncMeta.release_cutoff;
+    }
+
     function updateHeaderCounts() {
-      const releasedItems = allItems.filter(i => i.release_date <= todayStr);
+      const releasedItems = allItems.filter(i => inReleaseWindow(i) && i.release_date <= todayStr);
       const inTheatersCount = releasedItems.filter(i => i.media_type === 'movie' && !isItemOnOtt(i)).length;
       const onOttCount = releasedItems.filter(i => isItemOnOtt(i)).length;
 
@@ -379,7 +396,14 @@ pub const INDEX_HTML: &str = concat!(
       if (elUpOtt) elUpOtt.textContent = upcomingOttCount;
       document.getElementById('count-library').textContent = syncMeta.library_or_requested_count ?? 0;
 
-      const summary = `${syncMeta.total_movies || 0} Movies • ${syncMeta.total_series || 0} Web Series (Rolling 5-Month / 150-Day Window + Upcoming • Auto-pruned: ${syncMeta.pruned_last_run || 0})`;
+      document.getElementById('count-watchlist').textContent = watchlist.size;
+      const unreadCount = [...watchlist.values()].filter(entry => entry.alert_unread).length;
+      const unread = document.getElementById('watchlistUnread');
+      unread.hidden = unreadCount === 0;
+      unread.classList.toggle('hidden', unreadCount === 0);
+      if (unread.textContent !== `${unreadCount} new`) unread.textContent = `${unreadCount} new`;
+
+      const summary = `${syncMeta.total_movies || 0} Movies • ${syncMeta.total_series || 0} Web Series • ${syncMeta.retention_days ?? 150}-day release window`;
       document.getElementById('statusSummary').textContent = summary;
 
       const lastDisc = syncMeta.last_discovery_sync ? new Date(syncMeta.last_discovery_sync).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'}) : 'running...';
@@ -548,7 +572,7 @@ pub const INDEX_HTML: &str = concat!(
 
       // Pick top 5 popular released blockbusters with backdrop images
       const candidateItems = allItems
-        .filter(i => i.backdrop_path && i.vote_average > 0)
+        .filter(i => inReleaseWindow(i) && i.backdrop_path && i.vote_average > 0)
         .sort((a, b) => (b.popularity * 0.7 + b.vote_average * 10) - (a.popularity * 0.7 + a.vote_average * 10))
         .slice(0, 5);
 
@@ -780,6 +804,9 @@ pub const INDEX_HTML: &str = concat!(
       const sortMode = document.getElementById('sortFilter')?.value || 'newest';
 
       const filtered = allItems.filter(item => {
+        if (currentWindow === 'watchlist' && !watchlist.has(itemKey(item.media_type, item.tmdb_id))) return false;
+        if (currentWindow === 'library' && item.homelab_status === 'unrequested') return false;
+        if (!q && currentWindow !== 'watchlist' && currentWindow !== 'library' && !inReleaseWindow(item)) return false;
         if (!q) {
           if (currentWindow === 'released' && item.release_date > todayStr) return false;
           if (currentWindow === 'in_theaters' && (item.release_date > todayStr || item.media_type !== 'movie' || isItemOnOtt(item))) return false;
@@ -787,7 +814,6 @@ pub const INDEX_HTML: &str = concat!(
           if (currentWindow === 'upcoming' && item.release_date <= todayStr) return false;
           if (currentWindow === 'upcoming_theaters' && (item.release_date <= todayStr || item.media_type !== 'movie' || isItemOnOtt(item))) return false;
           if (currentWindow === 'upcoming_ott' && (item.release_date <= todayStr || !isItemOnOtt(item))) return false;
-          if (currentWindow === 'library' && item.homelab_status === 'unrequested') return false;
         }
 
         if (currentType !== 'all' && item.media_type !== currentType) return false;
@@ -835,6 +861,10 @@ pub const INDEX_HTML: &str = concat!(
       const empty = document.getElementById('emptyState');
 
       if (filtered.length === 0) {
+        empty.querySelector('p').textContent = currentWindow === 'watchlist' && watchlist.size === 0
+          ? 'Your watchlist is empty. Use Save on a movie or series to add it.'
+          : 'No matching Hindi movies or web series found.';
+        empty.querySelector('p + p').classList.toggle('hidden', currentWindow === 'watchlist' && watchlist.size === 0);
         grid.innerHTML = '';
         empty.classList.remove('hidden');
         return;
@@ -853,8 +883,7 @@ pub const INDEX_HTML: &str = concat!(
         if (diff > 0) {
           windowBadge = `⏳ In ${diff}d`;
         } else {
-          const daysLeft = Math.max(0, 150 + diff);
-          windowBadge = `${Math.abs(diff)}d ago • ${daysLeft}d left`;
+          windowBadge = `${Math.abs(diff)}d ago`;
         }
 
         const langTag = item.is_hindi_dub
@@ -914,13 +943,60 @@ pub const INDEX_HTML: &str = concat!(
                 </div>
               </div>
 
-              <div class="pt-1">
-                ${actionButtonHtml(item)}
+              <div class="pt-1 space-y-2">
+                ${watchlistAlertHtml(item)}
+                <div class="flex items-center gap-1.5">
+                  <div class="flex-1 min-w-0">${actionButtonHtml(item)}</div>
+                  ${watchlistButtonHtml(item)}
+                </div>
               </div>
             </div>
           </div>
         `;
       }).join('');
+    }
+
+    function watchlistButtonHtml(item) {
+      const saved = watchlist.has(itemKey(item.media_type, item.tmdb_id));
+      return `<button type="button" aria-pressed="${saved}" onclick="event.stopPropagation(); changeWatchlist(this, '${item.media_type}', ${item.tmdb_id}, '${saved ? 'DELETE' : 'PUT'}')" class="shrink-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer">${saved ? 'Saved' : 'Save'}</button>`;
+    }
+
+    function watchlistAlertHtml(item) {
+      if (!watchlist.get(itemKey(item.media_type, item.tmdb_id))?.alert_unread) return '';
+      return `<div class="flex flex-wrap items-center justify-between gap-1 text-[11px] text-amber-200">
+        <span>TVDB link found</span>
+        <button type="button" onclick="event.stopPropagation(); changeWatchlist(this, '${item.media_type}', ${item.tmdb_id}, 'POST')" class="px-1 rounded underline underline-offset-2 cursor-pointer">Mark read</button>
+      </div>`;
+    }
+
+    function updateModalWatchlist() {
+      const slot = document.getElementById('modalWatchlist');
+      if (!slot) return;
+      const item = allItems.find(item => itemKey(item.media_type, item.tmdb_id) === slot.dataset.key);
+      if (!item) return;
+      const html = watchlistButtonHtml(item);
+      if (slot.dataset.markup !== html) {
+        slot.innerHTML = html;
+        slot.dataset.markup = html;
+      }
+    }
+
+    async function changeWatchlist(button, type, id, method) {
+      const key = itemKey(type, id);
+      if (watchlistPending.has(key)) return;
+      watchlistPending.add(key);
+      button.disabled = true;
+      const suffix = method === 'POST' ? '/read' : '';
+      try {
+        const response = await fetch(`/api/watchlist/${type}/${id}${suffix}`, { method });
+        if (!response.ok) throw new Error('Could not update the watchlist');
+        await fetchCatalog();
+      } catch (error) {
+        showToast(error.message, true);
+      } finally {
+        watchlistPending.delete(key);
+        button.disabled = false;
+      }
     }
 
     const pendingRequests = new Set();
@@ -1145,6 +1221,7 @@ pub const INDEX_HTML: &str = concat!(
                 <a href="https://www.youtube.com/watch?v=${item.trailer_key}" target="_blank" rel="noopener" class="px-2.5 py-2 rounded-xl text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-400 hover:text-gray-200 border border-gray-700 transition" title="Open on YouTube">YouTube ↗</a>
               ` : ''}
               <a href="${tmdbUrl}" target="_blank" rel="noopener" class="px-3 py-2 rounded-xl text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700">TMDB ↗</a>
+              <span id="modalWatchlist" data-key="${itemKey(item.media_type, item.tmdb_id)}"></span>
               ${item.homelab_status !== 'unrequested' ? `
                 <button onclick="promptDeleteItem(${item.tmdb_id}, '${item.media_type}', '${(item.title || '').replace(/'/g, "\\'").replace(/"/g, '&quot;')}')" class="px-3 py-2 rounded-xl text-xs font-semibold bg-rose-600/15 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 transition inline-flex items-center gap-1.5 cursor-pointer">
                   <svg width="24" height="24" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
@@ -1160,6 +1237,7 @@ pub const INDEX_HTML: &str = concat!(
       `;
       modal.classList.remove('hidden');
       content.parentElement.scrollTop = 0;
+      updateModalWatchlist();
       content.querySelectorAll('[data-tag-field]').forEach(button => {
         button.addEventListener('click', () => showTaggedTitles(button.dataset.tag, button.dataset.tagField, item));
       });

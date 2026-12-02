@@ -1,5 +1,6 @@
 use crate::models::{
     HomelabStatus, MediaCreditsAndKeywords, MediaItem, MediaType, SyncStatus, TvdbMapping,
+    WatchlistEntry,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -111,6 +112,16 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS watchlist (
+                tmdb_id INTEGER NOT NULL,
+                media_type TEXT NOT NULL,
+                requestable_at TEXT,
+                read_at TEXT,
+                PRIMARY KEY (tmdb_id, media_type),
+                FOREIGN KEY (tmdb_id, media_type) REFERENCES media_items(tmdb_id, media_type)
+                    ON DELETE CASCADE
+            );
+
             CREATE TABLE IF NOT EXISTS media_details (
                 tmdb_id INTEGER NOT NULL,
                 media_type TEXT NOT NULL,
@@ -138,6 +149,18 @@ impl Database {
                 tx.execute(alter, [])?;
             }
         }
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS watchlist_requestable
+             AFTER UPDATE OF tvdb_id ON media_items
+             WHEN NEW.media_type = 'tv' AND OLD.tvdb_id = 0 AND NEW.tvdb_id > 0
+                  AND NEW.homelab_status IN ('unrequested', 'partially_available')
+             BEGIN
+                 UPDATE watchlist
+                 SET requestable_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+                 WHERE tmdb_id = NEW.tmdb_id AND media_type = NEW.media_type
+                       AND requestable_at IS NULL;
+             END;",
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -272,10 +295,88 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_watchlist(&self) -> Result<Vec<WatchlistEntry>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT w.tmdb_id, w.media_type,
+                    COALESCE(m.tvdb_id, 0) > 0 AND w.requestable_at IS NOT NULL AND w.read_at IS NULL
+             FROM watchlist w JOIN media_items m USING (tmdb_id, media_type)
+             ORDER BY w.media_type, w.tmdb_id",
+        )?;
+        let entries = stmt
+            .query_map([], |row| {
+                let media_type: String = row.get(1)?;
+                Ok(WatchlistEntry {
+                    tmdb_id: row.get(0)?,
+                    media_type: MediaType::parse_str(&media_type),
+                    alert_unread: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(entries)
+    }
+
+    pub fn save_title(&self, tmdb_id: i64, media_type: MediaType) -> Result<bool> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let saved = conn.execute(
+            "INSERT INTO watchlist (tmdb_id, media_type)
+             SELECT tmdb_id, media_type FROM media_items WHERE tmdb_id = ?1 AND media_type = ?2
+             ON CONFLICT DO NOTHING",
+            params![tmdb_id, media_type.as_str()],
+        )?;
+        if saved > 0 {
+            return Ok(true);
+        }
+        Ok(conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM watchlist WHERE tmdb_id = ?1 AND media_type = ?2)",
+            params![tmdb_id, media_type.as_str()],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn unsave_title(&self, tmdb_id: i64, media_type: MediaType) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "DELETE FROM watchlist WHERE tmdb_id = ?1 AND media_type = ?2",
+            params![tmdb_id, media_type.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_watchlist_alert_read(&self, tmdb_id: i64, media_type: MediaType) -> Result<()> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        conn.execute(
+            "UPDATE watchlist SET read_at = ?1
+             WHERE tmdb_id = ?2 AND media_type = ?3 AND requestable_at IS NOT NULL AND read_at IS NULL",
+            params![Utc::now().to_rfc3339(), tmdb_id, media_type.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub fn saved_series_to_check(&self) -> Result<Vec<i64>> {
+        let conn = self.conn.lock().expect("db mutex poisoned");
+        let mut stmt = conn.prepare_cached(
+            "SELECT m.tmdb_id FROM watchlist w
+             JOIN media_items m USING (tmdb_id, media_type)
+             WHERE m.media_type = 'tv' AND COALESCE(m.tvdb_id, 0) = 0
+               AND m.homelab_status IN ('unrequested', 'partially_available')
+             ORDER BY m.tmdb_id",
+        )?;
+        Ok(stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn prune_older_than(&self, cutoff_date: &str) -> Result<usize> {
         let conn = self.conn.lock().expect("db mutex poisoned");
         let deleted = conn.execute(
-            "DELETE FROM media_items WHERE release_date < ?1",
+            "DELETE FROM media_items
+             WHERE release_date < ?1 AND homelab_status = 'unrequested'
+               AND NOT EXISTS (
+                   SELECT 1 FROM watchlist
+                   WHERE watchlist.tmdb_id = media_items.tmdb_id
+                     AND watchlist.media_type = media_items.media_type
+               )",
             params![cutoff_date],
         )?;
         let _ = conn.execute_batch("PRAGMA shrink_memory;");
@@ -438,7 +539,13 @@ impl Database {
             .map_err(Into::into)
     }
 
-    pub fn get_sync_status(&self, today_date: &str, is_syncing: bool) -> Result<SyncStatus> {
+    pub fn get_sync_status(
+        &self,
+        today_date: &str,
+        release_cutoff: String,
+        retention_days: i64,
+        is_syncing: bool,
+    ) -> Result<SyncStatus> {
         // Compute all counts directly via SQL aggregate query without allocating Vec<MediaItem>
         let (
             total_movies,
@@ -452,12 +559,12 @@ impl Database {
                 "SELECT
                     COALESCE(SUM(CASE WHEN media_type = 'movie' THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN media_type = 'tv' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN release_date <= ?1 THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN release_date BETWEEN ?2 AND ?1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN release_date > ?1 THEN 1 ELSE 0 END), 0),
                     COALESCE(SUM(CASE WHEN homelab_status != 'unrequested' THEN 1 ELSE 0 END), 0)
                  FROM media_items",
             )?;
-            stmt.query_row(params![today_date], |row| {
+            stmt.query_row(params![today_date, release_cutoff], |row| {
                 Ok((
                     row.get::<_, i64>(0)? as usize,
                     row.get::<_, i64>(1)? as usize,
@@ -476,6 +583,8 @@ impl Database {
             .unwrap_or(0);
 
         Ok(SyncStatus {
+            release_cutoff,
+            retention_days,
             last_discovery_sync,
             last_status_sync,
             total_movies,

@@ -110,6 +110,8 @@ pub struct MediaItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncStatus {
+    pub release_cutoff: String,
+    pub retention_days: i64,
     pub last_discovery_sync: Option<String>,
     pub last_status_sync: Option<String>,
     pub total_movies: usize,
@@ -119,6 +121,13 @@ pub struct SyncStatus {
     pub library_or_requested_count: usize,
     pub pruned_last_run: usize,
     pub is_syncing: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WatchlistEntry {
+    pub tmdb_id: i64,
+    pub media_type: MediaType,
+    pub alert_unread: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]

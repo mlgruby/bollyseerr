@@ -1,8 +1,8 @@
 use crate::agent::AgentState;
 use crate::homelab::MissingTvdbId;
 use crate::models::{
-    ActingCredit, DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords,
-    RequestPayload, RequestResult, SyncStatus,
+    ActingCredit, DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords, MediaType,
+    RequestPayload, RequestResult, SyncStatus, WatchlistEntry,
 };
 use crate::ui::INDEX_HTML;
 use axum::extract::{Path, State};
@@ -10,9 +10,7 @@ use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::Utc;
 use serde_json::json;
-use std::sync::atomic::Ordering;
 use tower_http::compression::CompressionLayer;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -24,6 +22,15 @@ pub fn build_router(state: AgentState) -> Router {
         .route("/status", get(health_handler))
         .route("/api/status", get(sync_status_handler))
         .route("/api/items", get(list_items_handler))
+        .route("/api/watchlist", get(watchlist_handler))
+        .route(
+            "/api/watchlist/{media_type}/{id}",
+            axum::routing::put(save_title_handler).delete(unsave_title_handler),
+        )
+        .route(
+            "/api/watchlist/{media_type}/{id}/read",
+            post(mark_watchlist_alert_read_handler),
+        )
         .route("/api/details/{media_type}/{id}", get(item_details_handler))
         .route("/api/people/{id}/credits", get(person_credits_handler))
         .route("/api/request", post(request_item_handler))
@@ -43,9 +50,7 @@ async fn index_handler() -> Html<&'static str> {
 }
 
 async fn health_handler(State(state): State<AgentState>) -> impl IntoResponse {
-    let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-    let is_syncing = state.is_syncing.load(Ordering::SeqCst);
-    match state.db.get_sync_status(&today, is_syncing) {
+    match state.sync_status() {
         Ok(st) => (
             StatusCode::OK,
             Json(json!({
@@ -69,11 +74,8 @@ async fn health_handler(State(state): State<AgentState>) -> impl IntoResponse {
 async fn sync_status_handler(
     State(state): State<AgentState>,
 ) -> Result<Json<SyncStatus>, (StatusCode, String)> {
-    let today = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-    let is_syncing = state.is_syncing.load(Ordering::SeqCst);
     state
-        .db
-        .get_sync_status(&today, is_syncing)
+        .sync_status()
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -92,6 +94,49 @@ async fn list_items_handler(
         payload.to_string(),
     )
         .into_response())
+}
+
+async fn watchlist_handler(
+    State(state): State<AgentState>,
+) -> Result<Json<Vec<WatchlistEntry>>, StatusCode> {
+    state
+        .db
+        .get_watchlist()
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn save_title_handler(
+    State(state): State<AgentState>,
+    Path((media_type, id)): Path<(MediaType, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    match state.db.save_title(id, media_type) {
+        Ok(true) => Ok(StatusCode::NO_CONTENT),
+        Ok(false) => Err(StatusCode::NOT_FOUND),
+        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn unsave_title_handler(
+    State(state): State<AgentState>,
+    Path((media_type, id)): Path<(MediaType, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    state
+        .db
+        .unsave_title(id, media_type)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn mark_watchlist_alert_read_handler(
+    State(state): State<AgentState>,
+    Path((media_type, id)): Path<(MediaType, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    state
+        .db
+        .mark_watchlist_alert_read(id, media_type)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn request_item_handler(

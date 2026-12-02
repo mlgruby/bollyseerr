@@ -1,16 +1,16 @@
 use crate::config::Config;
 use crate::db::Database;
 use crate::homelab::HomelabClient;
-use crate::models::MediaCreditsAndKeywords;
+use crate::models::{MediaCreditsAndKeywords, MediaType, SyncStatus, TvdbMapping};
 use crate::tmdb::TmdbClient;
 use anyhow::Result;
-use chrono::{Duration as ChronoDuration, Utc};
-use std::collections::HashMap;
+use chrono::{Duration as ChronoDuration, NaiveDate, Utc};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::RwLock;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[derive(Clone)]
 pub struct AgentState {
@@ -85,11 +85,25 @@ impl AgentState {
         res
     }
 
+    fn release_cutoff(&self, today: NaiveDate) -> String {
+        (today - ChronoDuration::days(self.config.retention_days))
+            .format("%Y-%m-%d")
+            .to_string()
+    }
+
+    pub fn sync_status(&self) -> Result<SyncStatus> {
+        let today = Utc::now().date_naive();
+        self.db.get_sync_status(
+            &today.format("%Y-%m-%d").to_string(),
+            self.release_cutoff(today),
+            self.config.retention_days,
+            self.is_syncing.load(Ordering::SeqCst),
+        )
+    }
+
     async fn inner_discovery_and_prune(&self) -> Result<()> {
         let now = Utc::now().date_naive();
-        let min_date = (now - ChronoDuration::days(self.config.retention_days))
-            .format("%Y-%m-%d")
-            .to_string();
+        let min_date = self.release_cutoff(now);
         let max_date = (now + ChronoDuration::days(self.config.upcoming_days))
             .format("%Y-%m-%d")
             .to_string();
@@ -99,32 +113,36 @@ impl AgentState {
             min_date, max_date
         );
 
-        // 1. Prune movies and series older than 3 months (retention_days)
-        let pruned = self.db.prune_older_than(&min_date)?;
-        if pruned > 0 {
-            info!("Pruned {} expired titles older than {}", pruned, min_date);
-        }
-        self.db.set_meta("pruned_last_run", &pruned.to_string())?;
-
-        // 2. Discover Movies and Web Series from TMDB
         let discovered = self.tmdb.discover_all(&min_date, &max_date).await?;
         info!(
             "Upserting {} discovered movies & web series into SQLite (single transaction)",
             discovered.len()
         );
         self.db.upsert_batch(&discovered)?;
+        let refreshed_series: HashSet<i64> = discovered
+            .iter()
+            .filter_map(|item| {
+                (item.media_type == MediaType::Tv && item.tvdb_mapping != TvdbMapping::Unknown)
+                    .then_some(item.tmdb_id)
+            })
+            .collect();
         drop(discovered);
 
-        // Prune again in case any updated date moved before min_date
-        let extra_pruned = self.db.prune_older_than(&min_date)?;
-        let total_pruned = pruned + extra_pruned;
-        self.db
-            .set_meta("pruned_last_run", &total_pruned.to_string())?;
+        self.run_status_sync().await?;
+        // Saved series outside the discovery window still need metadata checks.
+        for id in self.db.saved_series_to_check()? {
+            if refreshed_series.contains(&id) {
+                continue;
+            }
+            match self.tmdb.get_tvdb_mapping(id).await {
+                Ok(mapping) => self.db.update_tvdb_mapping(id, mapping)?,
+                Err(error) => warn!("Could not refresh saved TV series {id}: {error}"),
+            }
+        }
+        let pruned = self.db.prune_older_than(&min_date)?;
+        self.db.set_meta("pruned_last_run", &pruned.to_string())?;
         self.db
             .set_meta("last_discovery_sync", &Utc::now().to_rfc3339())?;
-
-        // 3. Immediately run Homelab status sync so newly discovered items get their Radarr/Sonarr/Seerr badges
-        self.run_status_sync().await?;
         self.db.shrink_memory();
 
         info!("Discovery & status sync completed successfully");

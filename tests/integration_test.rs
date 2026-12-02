@@ -75,7 +75,7 @@ fn catalog_keywords_backfill_without_losing_existing_titles() {
     }
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("ALTER TABLE media_items DROP COLUMN keywords_json; ALTER TABLE media_items DROP COLUMN tvdb_id;")
+        .execute_batch("DROP TRIGGER watchlist_requestable; DROP TABLE watchlist; ALTER TABLE media_items DROP COLUMN keywords_json; ALTER TABLE media_items DROP COLUMN tvdb_id;")
         .unwrap();
 
     let db = Database::open(path.to_str().unwrap()).unwrap();
@@ -470,4 +470,158 @@ async fn sonarr_fallback_selects_the_exact_tvdb_series_after_seerr_rejection() {
     assert_eq!(item.sonarr_id, Some(77));
     assert_eq!(item.seerr_request_id, None);
     assert_eq!(item.homelab_status, HomelabStatus::Monitored);
+}
+
+#[tokio::test]
+async fn saved_series_outside_release_window_becomes_requestable_once() {
+    use bollyseerr::models::TvdbMapping;
+
+    let tmdb = MockServer::start().await;
+    for route in ["/discover/movie", "/discover/tv"] {
+        Mock::given(method("GET"))
+            .and(path(route))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "results": [], "total_pages": 0
+            })))
+            .mount(&tmdb)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/tv/201/external_ids"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tvdb_id": 42})))
+        .expect(1)
+        .mount(&tmdb)
+        .await;
+
+    let folder = tempfile::tempdir().unwrap();
+    let db_path = folder.path().join("watchlist.db");
+    let db = Database::open(db_path.to_str().unwrap()).unwrap();
+    let mut saved = sample_item(201, MediaType::Tv, "Saved Series", "2020-06-01");
+    saved.tvdb_mapping = TvdbMapping::Missing;
+    db.upsert_item(&saved).unwrap();
+    let mut linked = sample_item(202, MediaType::Tv, "Already Linked", "2020-06-01");
+    linked.tvdb_mapping = TvdbMapping::Linked(43);
+    db.upsert_item(&linked).unwrap();
+    let mut requested = sample_item(201, MediaType::Movie, "Requested Movie", "2020-06-01");
+    requested.homelab_status = HomelabStatus::Requested;
+    db.upsert_item(&requested).unwrap();
+    let mut available = sample_item(203, MediaType::Movie, "Available Movie", "2020-06-01");
+    available.homelab_status = HomelabStatus::Available;
+    db.upsert_item(&available).unwrap();
+    let expired = sample_item(204, MediaType::Movie, "Expired Movie", "2020-06-01");
+    db.upsert_item(&expired).unwrap();
+
+    let cfg = Config {
+        tmdb_base_url: tmdb.uri(),
+        tmdb_api_key: "test".into(),
+        seerr_settings_path: "/nonexistent".into(),
+        seerr_api_key: None,
+        radarr_api_key: None,
+        sonarr_api_key: None,
+        retention_days: 150,
+        ..Config::from_env()
+    };
+    let state = AgentState::new(cfg, db.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let api = bollyseerr::api::build_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let http = reqwest::Client::new();
+    for id in [201, 201, 202] {
+        assert_eq!(
+            http.put(format!("{origin}/api/watchlist/tv/{id}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+    }
+    assert_eq!(
+        http.put(format!("{origin}/api/watchlist/tv/999"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert!(
+        !db.get_watchlist()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.alert_unread)
+    );
+
+    state.run_discovery_and_prune().await.unwrap();
+    let saved_entries: serde_json::Value = http
+        .get(format!("{origin}/api/watchlist"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        saved_entries,
+        json!([
+            {"tmdb_id":201,"media_type":"tv","alert_unread":true},
+            {"tmdb_id":202,"media_type":"tv","alert_unread":false}
+        ])
+    );
+    let reopened = Database::open(db_path.to_str().unwrap()).unwrap();
+    assert!(reopened.get_watchlist().unwrap()[0].alert_unread);
+    assert_eq!(
+        db.get_item(201, MediaType::Tv)
+            .unwrap()
+            .unwrap()
+            .tvdb_mapping,
+        TvdbMapping::Linked(42)
+    );
+    assert!(db.get_item(201, MediaType::Movie).unwrap().is_some());
+    assert!(db.get_item(203, MediaType::Movie).unwrap().is_some());
+    assert!(db.get_item(204, MediaType::Movie).unwrap().is_none());
+    assert_eq!(state.sync_status().unwrap().released_count, 0);
+
+    assert_eq!(
+        http.post(format!("{origin}/api/watchlist/tv/201/read"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    db.update_tvdb_mapping(201, TvdbMapping::Missing).unwrap();
+    db.update_tvdb_mapping(201, TvdbMapping::Linked(42))
+        .unwrap();
+    assert!(!reopened.get_watchlist().unwrap()[0].alert_unread);
+
+    assert_eq!(
+        http.delete(format!("{origin}/api/watchlist/tv/201"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        204
+    );
+    db.prune_older_than("2021-01-01").unwrap();
+    assert!(db.get_item(201, MediaType::Tv).unwrap().is_none());
+    assert!(db.get_item(201, MediaType::Movie).unwrap().is_some());
+    server.abort();
+}
+
+#[test]
+fn discovery_upsert_creates_alert_and_preserves_it_across_refreshes() {
+    use bollyseerr::models::TvdbMapping;
+
+    let db = Database::open(":memory:").unwrap();
+    let mut series = sample_item(201, MediaType::Tv, "Example", "2026-11-20");
+    series.tvdb_mapping = TvdbMapping::Missing;
+    db.upsert_item(&series).unwrap();
+    assert!(db.save_title(201, MediaType::Tv).unwrap());
+    series.tvdb_mapping = TvdbMapping::Linked(42);
+    db.upsert_batch(&[series.clone()]).unwrap();
+    assert!(db.get_watchlist().unwrap()[0].alert_unread);
+    db.mark_watchlist_alert_read(201, MediaType::Tv).unwrap();
+    db.upsert_batch(&[series]).unwrap();
+    assert!(!db.get_watchlist().unwrap()[0].alert_unread);
 }
