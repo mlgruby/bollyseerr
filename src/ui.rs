@@ -451,17 +451,20 @@ pub const INDEX_HTML: &str = concat!(
         <svg width="24" height="24" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
       </button>`;
 
+      if (item.media_type === 'tv') {
+        const seasonButton = item.tvdb_mapping === 'missing'
+          ? `<button disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="flex-1 min-w-0 py-1.5 px-2 rounded-lg text-xs font-semibold bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>`
+          : `<button type="button" onclick="event.stopPropagation(); openSeasonPicker(${item.tmdb_id})" class="flex-1 min-w-0 py-1.5 px-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer">Request Seasons</button>`;
+        return `<div class="flex items-center gap-1.5">
+          ${seasonButton}
+          ${st !== 'unrequested' ? trashBtn : ''}
+        </div>`;
+      }
+
       if (st === 'available') {
         return `<div class="flex items-center gap-1.5">
           <button disabled class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-default truncate">✓ In Library</button>
           ${trashBtn}
-        </div>`;
-      }
-      if (item.media_type === 'tv' && item.tvdb_mapping === 'missing' &&
-          (st === 'unrequested' || st === 'partially_available')) {
-        return `<div class="flex items-center gap-1.5">
-          <button disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>
-          ${st === 'partially_available' ? trashBtn : ''}
         </div>`;
       }
       if (st === 'partially_available') {
@@ -1001,7 +1004,109 @@ pub const INDEX_HTML: &str = concat!(
 
     const pendingRequests = new Set();
 
-    async function requestItem(button, tmdbId, mediaType) {
+    async function openSeasonPicker(tmdbId) {
+      const item = allItems.find(item => item.media_type === 'tv' && item.tmdb_id === tmdbId);
+      if (!item) return;
+      stopTrailerInModal();
+      const content = document.getElementById('modalContent');
+      content.innerHTML = `
+        <div class="p-5 space-y-4">
+          <div class="flex items-center justify-between gap-3">
+            <button type="button" data-back class="px-3 py-2 rounded-xl text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-300 border border-gray-700 cursor-pointer">← Back to title</button>
+            <button type="button" onclick="closeModal()" aria-label="Close" class="w-8 h-8 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-200 cursor-pointer">✕</button>
+          </div>
+          <div>
+            <h2 class="text-xl font-extrabold text-white">Request Seasons</h2>
+            <p class="mt-1 text-sm text-gray-400">${escapeHtml(item.title)}</p>
+          </div>
+          <p role="status" class="text-sm text-gray-300">Loading seasons from Jellyseerr…</p>
+          <form id="seasonForm" class="hidden space-y-4">
+            <fieldset class="divide-y divide-gray-800 border-y border-gray-800">
+              <legend class="sr-only">Seasons to request</legend>
+            </fieldset>
+            <div class="flex flex-wrap items-center justify-between gap-3">
+              <button type="button" data-select-all class="px-3 py-2 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer">Select all available</button>
+              <button type="submit" disabled class="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 enabled:hover:bg-indigo-500 text-white enabled:cursor-pointer disabled:opacity-50">Request selected seasons</button>
+            </div>
+          </form>
+        </div>
+      `;
+      const modal = document.getElementById('detailModal');
+      modal.classList.remove('hidden');
+      content.parentElement.scrollTop = 0;
+      const back = content.querySelector('[data-back]');
+      back.addEventListener('click', () => openModal(tmdbId, 'tv'));
+      back.focus();
+      const status = content.querySelector('[role="status"]');
+      const form = content.querySelector('#seasonForm');
+      const submit = form.querySelector('[type="submit"]');
+      const selectAll = form.querySelector('[data-select-all]');
+
+      try {
+        const response = await fetch(`/api/series/${tmdbId}/seasons`);
+        if (!response.ok) throw new Error(await response.text());
+        const seasons = await response.json();
+        if (!form.isConnected || modal.classList.contains('hidden')) return;
+        const labels = {
+          requested: 'Already requested',
+          in_library: 'In library',
+          partially_available: 'Partly in library',
+          unavailable: 'Unavailable'
+        };
+        form.querySelector('fieldset').insertAdjacentHTML('beforeend', seasons.map(season => `
+          <label class="flex items-center gap-3 py-3 px-2 text-sm text-gray-200">
+            <input type="checkbox" name="season" value="${season.season_number}" class="h-4 w-4 accent-indigo-500"
+              ${season.status === 'requestable' ? '' : 'disabled'}>
+            <span class="font-semibold">Season ${season.season_number}</span>
+            <span class="ml-auto text-right text-xs text-gray-400">${labels[season.status] || `${season.episode_count} ${season.episode_count === 1 ? 'episode' : 'episodes'}`}</span>
+          </label>
+        `).join(''));
+        const choices = [...form.querySelectorAll('input:not(:disabled)')];
+        status.textContent = choices.length ? 'Choose the seasons to send to Jellyseerr.' : 'There are no seasons available to request.';
+        form.classList.remove('hidden');
+        selectAll.hidden = choices.length < 2;
+        if (!seasons.length) form.classList.add('hidden');
+
+        const selected = () => new FormData(form).getAll('season').map(Number);
+        const updateSelection = () => {
+          const count = selected().length;
+          submit.disabled = count === 0 || pendingRequests.has(`tv:${tmdbId}`);
+          submit.textContent = count ? `Request ${count} ${count === 1 ? 'season' : 'seasons'}` : 'Request selected seasons';
+          selectAll.textContent = count === choices.length ? 'Clear selection' : 'Select all available';
+        };
+        form.addEventListener('change', updateSelection);
+        selectAll.addEventListener('click', () => {
+          const check = selected().length !== choices.length;
+          choices.forEach(input => { input.checked = check; });
+          updateSelection();
+        });
+        form.addEventListener('submit', async event => {
+          event.preventDefault();
+          const numbers = selected();
+          if (!numbers.length) return;
+          form.querySelector('fieldset').disabled = true;
+          selectAll.disabled = true;
+          const result = await requestItem(submit, tmdbId, 'tv', numbers);
+          if (!form.isConnected || modal.classList.contains('hidden')) return;
+          if (result?.success || result?.refresh) {
+            const updated = allItems.find(item => item.media_type === 'tv' && item.tmdb_id === tmdbId);
+            if (updated?.tvdb_mapping === 'missing') {
+              openModal(tmdbId, 'tv');
+            } else {
+              await openSeasonPicker(tmdbId);
+            }
+          } else {
+            form.querySelector('fieldset').disabled = false;
+            selectAll.disabled = false;
+            updateSelection();
+          }
+        });
+      } catch (error) {
+        if (status.isConnected) status.textContent = error.message || 'Could not load seasons.';
+      }
+    }
+
+    async function requestItem(button, tmdbId, mediaType, seasons) {
       const key = `${mediaType}:${tmdbId}`;
       if (pendingRequests.has(key)) return;
       pendingRequests.add(key);
@@ -1014,7 +1119,7 @@ pub const INDEX_HTML: &str = concat!(
         const resp = await fetch('/api/request', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ tmdb_id: tmdbId, media_type: mediaType, seasons: 'all' })
+          body: JSON.stringify({ tmdb_id: tmdbId, media_type: mediaType, seasons })
         });
         const data = await resp.json();
         const confirmed = resp.ok && data.success;
@@ -1023,8 +1128,12 @@ pub const INDEX_HTML: &str = concat!(
           const item = allItems.find(item => item.tmdb_id === tmdbId && item.media_type === mediaType);
           if (modalAction?.isConnected && item) modalAction.innerHTML = actionButtonHtml(item);
         }
-        if (!confirmed) throw new Error(data.message || 'Request failed');
+        if (!confirmed) {
+          showToast(`✗ ${data.message || 'Request failed'}`, true);
+          return { success: false, refresh: resp.status === 422 };
+        }
         showToast(`✓ ${data.message}`);
+        return { success: true };
       } catch (err) {
         showToast(`✗ ${err.message}`, true);
       } finally {
