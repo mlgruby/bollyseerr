@@ -149,6 +149,12 @@ pub const INDEX_HTML: &str = concat!(
           <optgroup id="ottProviders" label="Platforms" hidden></optgroup>
         </select>
 
+        <select id="tvdbFilter" aria-label="TVDB status" onchange="renderHeroSpotlight(); renderGrid()" class="max-w-full bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500 cursor-pointer">
+          <option value="all">TVDB: All titles</option>
+          <option value="hide-missing">Hide missing TVDB IDs</option>
+          <option value="missing-only">Missing TVDB IDs only</option>
+        </select>
+
         <select id="sortFilter" onchange="renderGrid()" class="bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500">
           <option value="newest">Latest Releases</option>
           <option value="rating">Top Rated (★)</option>
@@ -373,6 +379,13 @@ pub const INDEX_HTML: &str = concat!(
       if (select.selectedIndex === -1) select.value = 'all';
     }
 
+    function matchesTvdbFilter(item, mode) {
+      const missing = item.media_type === 'tv' && item.tvdb_mapping === 'missing';
+      if (mode === 'hide-missing') return !missing;
+      if (mode === 'missing-only') return missing;
+      return true;
+    }
+
     function inReleaseWindow(item) {
       return !syncMeta.release_cutoff || item.release_date >= syncMeta.release_cutoff;
     }
@@ -444,45 +457,32 @@ pub const INDEX_HTML: &str = concat!(
       return '';
     }
 
-    function actionButtonHtml(item) {
-      const st = item.homelab_status;
+    function deleteButtonHtml(item) {
+      if (item.homelab_status === 'unrequested') return '';
       const safeTitle = (item.title || '').replace(/'/g, "\\'").replace(/"/g, '&quot;');
-      const trashBtn = `<button onclick="event.stopPropagation(); promptDeleteItem(${item.tmdb_id}, '${item.media_type}', '${safeTitle}')" title="Delete from Radarr/Sonarr & Jellyfin" class="px-2 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-600/30 text-rose-300 hover:text-rose-100 border border-rose-500/30 transition cursor-pointer flex items-center justify-center shrink-0">
+      return `<button type="button" aria-label="Delete from Homelab" onclick="event.stopPropagation(); promptDeleteItem(${item.tmdb_id}, '${item.media_type}', '${safeTitle}')" title="Delete from Radarr/Sonarr & Jellyfin" class="min-h-9 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-600/30 text-rose-300 hover:text-rose-100 border border-rose-500/30 transition cursor-pointer flex items-center justify-center shrink-0">
         <svg width="24" height="24" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/></svg>
       </button>`;
+    }
 
+    function actionButtonHtml(item) {
+      const st = item.homelab_status;
+      const base = 'w-full min-h-10 py-2 px-2.5 rounded-lg text-xs font-semibold transition';
+      const primary = `${base} bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer`;
       if (item.media_type === 'tv') {
-        const seasonButton = item.tvdb_mapping === 'missing'
-          ? `<button disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="flex-1 min-w-0 py-1.5 px-2 rounded-lg text-xs font-semibold bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>`
-          : `<button type="button" onclick="event.stopPropagation(); openSeasonPicker(${item.tmdb_id})" class="flex-1 min-w-0 py-1.5 px-2 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition cursor-pointer">Request Seasons</button>`;
-        return `<div class="flex items-center gap-1.5">
-          ${seasonButton}
-          ${st !== 'unrequested' ? trashBtn : ''}
-        </div>`;
+        if (item.tvdb_mapping === 'missing') {
+          return `<button type="button" disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="${base} bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>`;
+        }
+        return `<button type="button" onclick="event.stopPropagation(); openSeasonPicker(${item.tmdb_id})" class="${primary}">Request Seasons</button>`;
       }
 
       if (st === 'available') {
-        return `<div class="flex items-center gap-1.5">
-          <button disabled class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-default truncate">✓ In Library</button>
-          ${trashBtn}
-        </div>`;
-      }
-      if (st === 'partially_available') {
-        return `<div class="flex items-center gap-1.5">
-          <button onclick="event.stopPropagation(); requestItem(this, ${item.tmdb_id}, '${item.media_type}')" class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-teal-500/20 hover:bg-teal-500/30 text-teal-200 border border-teal-500/30 transition cursor-pointer truncate">Request Rest</button>
-          ${trashBtn}
-        </div>`;
+        return `<button type="button" disabled class="${base} bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-default">✓ In Library</button>`;
       }
       if (st === 'monitored' || st === 'requested') {
-        return `<div class="flex items-center gap-1.5">
-          <button disabled class="flex-1 py-1.5 px-2.5 rounded-lg text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30 cursor-default truncate">⏳ Requested</button>
-          ${trashBtn}
-        </div>`;
+        return `<button type="button" disabled class="${base} bg-amber-500/20 text-amber-300 border border-amber-500/30 cursor-default">${st === 'monitored' ? 'Monitored' : 'Requested'}</button>`;
       }
-      return `<button onclick="event.stopPropagation(); requestItem(this, ${item.tmdb_id}, '${item.media_type}')" class="w-full py-1.5 px-3 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm shadow-indigo-500/30 transition cursor-pointer flex items-center justify-center gap-1">
-        <svg width="24" height="24" class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2.5" d="M12 4v16m8-8H4"/></svg>
-        Request
-      </button>`;
+      return `<button type="button" onclick="event.stopPropagation(); requestItem(this, ${item.tmdb_id}, '${item.media_type}')" class="${primary}">${st === 'partially_available' ? 'Request Rest' : 'Request'}</button>`;
     }
 
     function fuzzyMatch(haystack, needle) {
@@ -574,8 +574,9 @@ pub const INDEX_HTML: &str = concat!(
       }
 
       // Pick top 5 popular released blockbusters with backdrop images
+      const tvdbMode = document.getElementById('tvdbFilter').value;
       const candidateItems = allItems
-        .filter(i => inReleaseWindow(i) && i.backdrop_path && i.vote_average > 0)
+        .filter(i => matchesTvdbFilter(i, tvdbMode) && inReleaseWindow(i) && i.backdrop_path && i.vote_average > 0)
         .sort((a, b) => (b.popularity * 0.7 + b.vote_average * 10) - (a.popularity * 0.7 + a.vote_average * 10))
         .slice(0, 5);
 
@@ -661,6 +662,7 @@ pub const INDEX_HTML: &str = concat!(
                 <div class="w-36">
                   ${actionButtonHtml(item)}
                 </div>
+                ${deleteButtonHtml(item)}
               </div>
             </div>
           </div>
@@ -806,7 +808,9 @@ pub const INDEX_HTML: &str = concat!(
       const ottMode = document.getElementById('ottFilter')?.value || 'all';
       const sortMode = document.getElementById('sortFilter')?.value || 'newest';
 
+      const tvdbMode = document.getElementById('tvdbFilter').value;
       const filtered = allItems.filter(item => {
+        if (!matchesTvdbFilter(item, tvdbMode)) return false;
         if (currentWindow === 'watchlist' && !watchlist.has(itemKey(item.media_type, item.tmdb_id))) return false;
         if (currentWindow === 'library' && item.homelab_status === 'unrequested') return false;
         if (!q && currentWindow !== 'watchlist' && currentWindow !== 'library' && !inReleaseWindow(item)) return false;
@@ -921,14 +925,11 @@ pub const INDEX_HTML: &str = concat!(
             <div class="relative aspect-[2/3] bg-gray-950 overflow-hidden">
               ${posterArtHtml}
               <div class="absolute inset-0 bg-gradient-to-t from-gray-950 via-transparent to-black/40"></div>
-              <div class="absolute top-2 left-2 flex flex-wrap gap-1">
+              <div class="absolute top-2 inset-x-2 flex flex-wrap items-center gap-1">
                 ${typeBadge}
                 ${langTag}
               </div>
-              <div class="absolute top-2 right-2">
-                ${statusBadgeHtml(item)}
-              </div>
-              <div class="absolute bottom-2 left-2 right-2 flex items-center justify-between text-[11px] text-gray-200 font-medium">
+              <div class="absolute bottom-2 inset-x-2 flex flex-wrap items-center justify-between gap-1 text-[11px] text-gray-200 font-medium">
                 <span class="bg-black/65 backdrop-blur-sm px-2 py-0.5 rounded-md border border-white/10">${item.release_date}</span>
                 ${ratingBadge}
               </div>
@@ -940,7 +941,8 @@ pub const INDEX_HTML: &str = concat!(
                   ${item.title}
                 </h3>
                 <p class="text-[11px] text-gray-400 mt-0.5">${windowBadge}</p>
-                <div class="flex flex-wrap gap-1 mt-1.5">
+                <div class="flex flex-wrap items-center gap-1.5 mt-2">
+                  ${statusBadgeHtml(item)}
                   ${releaseModeTag}
                   ${ottPills}
                 </div>
@@ -948,9 +950,10 @@ pub const INDEX_HTML: &str = concat!(
 
               <div class="pt-1 space-y-2">
                 ${watchlistAlertHtml(item)}
-                <div class="flex items-center gap-1.5">
-                  <div class="flex-1 min-w-0">${actionButtonHtml(item)}</div>
+                ${actionButtonHtml(item)}
+                <div class="flex flex-wrap items-center justify-between gap-2">
                   ${watchlistButtonHtml(item)}
+                  ${deleteButtonHtml(item)}
                 </div>
               </div>
             </div>
@@ -961,7 +964,7 @@ pub const INDEX_HTML: &str = concat!(
 
     function watchlistButtonHtml(item) {
       const saved = watchlist.has(itemKey(item.media_type, item.tmdb_id));
-      return `<button type="button" aria-pressed="${saved}" onclick="event.stopPropagation(); changeWatchlist(this, '${item.media_type}', ${item.tmdb_id}, '${saved ? 'DELETE' : 'PUT'}')" class="shrink-0 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer">${saved ? 'Saved' : 'Save'}</button>`;
+      return `<button type="button" aria-pressed="${saved}" onclick="event.stopPropagation(); changeWatchlist(this, '${item.media_type}', ${item.tmdb_id}, '${saved ? 'DELETE' : 'PUT'}')" class="shrink-0 min-h-9 px-2.5 py-1.5 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer">${saved ? 'Saved' : 'Save'}</button>`;
     }
 
     function watchlistAlertHtml(item) {
