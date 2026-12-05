@@ -473,7 +473,12 @@ pub const INDEX_HTML: &str = concat!(
         if (item.tvdb_mapping === 'missing') {
           return `<button type="button" disabled title="This series needs a TheTVDB link in TMDB before it can be requested" class="${base} bg-gray-800 text-gray-300 border border-gray-700 cursor-default">Missing TVDB ID</button>`;
         }
-        return `<button type="button" onclick="event.stopPropagation(); openSeasonPicker(${item.tmdb_id})" class="${primary}">Request Seasons</button>`;
+        const isTracked = st !== 'unrequested';
+        const seasonAction = isTracked ? 'View Seasons' : 'Request Seasons';
+        const seasonStyle = isTracked
+          ? `${base} bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer`
+          : primary;
+        return `<button type="button" onclick="event.stopPropagation(); openSeasonPicker(${item.tmdb_id})" class="${seasonStyle}">${seasonAction}</button>`;
       }
 
       if (st === 'available') {
@@ -1019,15 +1024,15 @@ pub const INDEX_HTML: &str = concat!(
             <button type="button" onclick="closeModal()" aria-label="Close" class="w-8 h-8 rounded-full bg-gray-800 hover:bg-gray-700 text-gray-200 cursor-pointer">✕</button>
           </div>
           <div>
-            <h2 class="text-xl font-extrabold text-white">Request Seasons</h2>
+            <h2 class="text-xl font-extrabold text-white">Seasons</h2>
             <p class="mt-1 text-sm text-gray-400">${escapeHtml(item.title)}</p>
           </div>
           <p role="status" class="text-sm text-gray-300">Loading seasons from Jellyseerr…</p>
           <form id="seasonForm" class="hidden space-y-4">
             <fieldset class="divide-y divide-gray-800 border-y border-gray-800">
-              <legend class="sr-only">Seasons to request</legend>
+              <legend class="sr-only">Season availability</legend>
             </fieldset>
-            <div class="flex flex-wrap items-center justify-between gap-3">
+            <div data-season-actions class="hidden flex flex-wrap items-center justify-between gap-3">
               <button type="button" data-select-all class="px-3 py-2 rounded-lg text-xs font-semibold bg-gray-800 hover:bg-gray-700 text-gray-200 border border-gray-700 cursor-pointer">Select all available</button>
               <button type="submit" disabled class="px-4 py-2 rounded-lg text-xs font-semibold bg-indigo-600 enabled:hover:bg-indigo-500 text-white enabled:cursor-pointer disabled:opacity-50">Request selected seasons</button>
             </div>
@@ -1056,19 +1061,32 @@ pub const INDEX_HTML: &str = concat!(
           partially_available: 'Partly in library',
           unavailable: 'Unavailable'
         };
-        form.querySelector('fieldset').insertAdjacentHTML('beforeend', seasons.map(season => `
-          <label class="flex items-center gap-3 py-3 px-2 text-sm text-gray-200">
-            <input type="checkbox" name="season" value="${season.season_number}" class="h-4 w-4 accent-indigo-500"
-              ${season.status === 'requestable' ? '' : 'disabled'}>
-            <span class="font-semibold">Season ${season.season_number}</span>
-            <span class="ml-auto text-right text-xs text-gray-400">${labels[season.status] || `${season.episode_count} ${season.episode_count === 1 ? 'episode' : 'episodes'}`}</span>
-          </label>
-        `).join(''));
-        const choices = [...form.querySelectorAll('input:not(:disabled)')];
-        status.textContent = choices.length ? 'Choose the seasons to send to Jellyseerr.' : 'There are no seasons available to request.';
+        const rowClass = 'flex items-center gap-3 py-3 px-2 text-sm text-gray-200';
+        form.querySelector('fieldset').insertAdjacentHTML('beforeend', seasons.map(season => {
+          const name = `<span class="font-semibold">Season ${season.season_number}</span>`;
+          const note = `<span class="ml-auto text-right text-xs text-gray-400">${labels[season.status] || `${season.episode_count} ${season.episode_count === 1 ? 'episode' : 'episodes'}`}</span>`;
+          if (season.status !== 'requestable') return `<div class="${rowClass}">${name}${note}</div>`;
+          return `<label class="${rowClass} cursor-pointer">
+            <input type="checkbox" name="season" value="${season.season_number}" class="h-4 w-4 accent-indigo-500">
+            ${name}${note}
+          </label>`;
+        }).join(''));
+        if (!seasons.length) {
+          status.textContent = 'Jellyseerr hasn’t listed any seasons for this title yet.';
+          return;
+        }
         form.classList.remove('hidden');
+        const choices = [...form.querySelectorAll('input[name="season"]')];
+        if (!choices.length) {
+          const covered = seasons.every(season => ['requested', 'in_library', 'partially_available'].includes(season.status));
+          status.textContent = covered
+            ? 'All listed seasons are already requested or in your library.'
+            : 'There are no seasons available to request.';
+          return;
+        }
+        status.textContent = 'Choose the seasons to send to Jellyseerr.';
+        form.querySelector('[data-season-actions]').classList.remove('hidden');
         selectAll.hidden = choices.length < 2;
-        if (!seasons.length) form.classList.add('hidden');
 
         const selected = () => new FormData(form).getAll('season').map(Number);
         const updateSelection = () => {
