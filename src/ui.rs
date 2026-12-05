@@ -149,6 +149,12 @@ pub const INDEX_HTML: &str = concat!(
           <optgroup id="ottProviders" label="Platforms" hidden></optgroup>
         </select>
 
+        <select id="tvdbFilter" aria-label="TVDB status" onchange="renderHeroSpotlight(); renderGrid()" class="max-w-full bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500 cursor-pointer">
+          <option value="all">TVDB: All titles</option>
+          <option value="hide-missing">Hide missing TVDB IDs</option>
+          <option value="missing-only">Missing TVDB IDs only</option>
+        </select>
+
         <select id="sortFilter" onchange="renderGrid()" class="bg-gray-900 border border-gray-800 rounded-xl px-2.5 py-1.5 text-xs text-gray-300 focus:outline-none focus:border-indigo-500">
           <option value="newest">Latest Releases</option>
           <option value="rating">Top Rated (★)</option>
@@ -373,6 +379,13 @@ pub const INDEX_HTML: &str = concat!(
       if (select.selectedIndex === -1) select.value = 'all';
     }
 
+    function matchesTvdbFilter(item, mode) {
+      const missing = item.media_type === 'tv' && item.tvdb_mapping === 'missing';
+      if (mode === 'hide-missing') return !missing;
+      if (mode === 'missing-only') return missing;
+      return true;
+    }
+
     function inReleaseWindow(item) {
       return !syncMeta.release_cutoff || item.release_date >= syncMeta.release_cutoff;
     }
@@ -561,8 +574,9 @@ pub const INDEX_HTML: &str = concat!(
       }
 
       // Pick top 5 popular released blockbusters with backdrop images
+      const tvdbMode = document.getElementById('tvdbFilter').value;
       const candidateItems = allItems
-        .filter(i => inReleaseWindow(i) && i.backdrop_path && i.vote_average > 0)
+        .filter(i => matchesTvdbFilter(i, tvdbMode) && inReleaseWindow(i) && i.backdrop_path && i.vote_average > 0)
         .sort((a, b) => (b.popularity * 0.7 + b.vote_average * 10) - (a.popularity * 0.7 + a.vote_average * 10))
         .slice(0, 5);
 
@@ -794,7 +808,9 @@ pub const INDEX_HTML: &str = concat!(
       const ottMode = document.getElementById('ottFilter')?.value || 'all';
       const sortMode = document.getElementById('sortFilter')?.value || 'newest';
 
+      const tvdbMode = document.getElementById('tvdbFilter').value;
       const filtered = allItems.filter(item => {
+        if (!matchesTvdbFilter(item, tvdbMode)) return false;
         if (currentWindow === 'watchlist' && !watchlist.has(itemKey(item.media_type, item.tmdb_id))) return false;
         if (currentWindow === 'library' && item.homelab_status === 'unrequested') return false;
         if (!q && currentWindow !== 'watchlist' && currentWindow !== 'library' && !inReleaseWindow(item)) return false;
