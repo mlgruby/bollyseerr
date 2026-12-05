@@ -134,7 +134,37 @@ pub struct WatchlistEntry {
 pub struct RequestPayload {
     pub tmdb_id: i64,
     pub media_type: MediaType,
-    pub seasons: Option<String>, // "all" or "latest" for TV
+    pub seasons: Option<SeasonSelection>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SeasonSelection {
+    All(AllSeasons),
+    Selected(Vec<i64>),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllSeasons {
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeasonRequestStatus {
+    Requestable,
+    Requested,
+    PartiallyAvailable,
+    InLibrary,
+    Unavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RequestSeason {
+    pub season_number: i64,
+    pub episode_count: i64,
+    pub status: SeasonRequestStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]

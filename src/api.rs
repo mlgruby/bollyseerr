@@ -1,8 +1,8 @@
 use crate::agent::AgentState;
-use crate::homelab::MissingTvdbId;
+use crate::homelab::{InvalidSeasonSelection, MissingTvdbId};
 use crate::models::{
     ActingCredit, DeletePayload, DeleteResult, HomelabStatus, MediaCreditsAndKeywords, MediaType,
-    RequestPayload, RequestResult, SyncStatus, WatchlistEntry,
+    RequestPayload, RequestResult, RequestSeason, SyncStatus, WatchlistEntry,
 };
 use crate::ui::INDEX_HTML;
 use axum::extract::{Path, State};
@@ -33,6 +33,7 @@ pub fn build_router(state: AgentState) -> Router {
         )
         .route("/api/details/{media_type}/{id}", get(item_details_handler))
         .route("/api/people/{id}/credits", get(person_credits_handler))
+        .route("/api/series/{id}/seasons", get(request_seasons_handler))
         .route("/api/request", post(request_item_handler))
         .route(
             "/api/delete",
@@ -139,6 +140,30 @@ async fn mark_watchlist_alert_read_handler(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+async fn request_seasons_handler(
+    State(state): State<AgentState>,
+    Path(id): Path<i64>,
+) -> Result<Json<Vec<RequestSeason>>, (StatusCode, String)> {
+    let item = state.db.get_item(id, MediaType::Tv).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Could not read the catalog".to_string(),
+        )
+    })?;
+    if item.is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "Series not found in the catalog".to_string(),
+        ));
+    }
+    state
+        .homelab
+        .request_seasons(id)
+        .await
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
+}
+
 async fn request_item_handler(
     State(state): State<AgentState>,
     Json(payload): Json<RequestPayload>,
@@ -162,7 +187,7 @@ async fn request_item_handler(
             (StatusCode::OK, Json(res))
         }
         Err(e) => (
-            if e.is::<MissingTvdbId>() {
+            if e.is::<MissingTvdbId>() || e.is::<InvalidSeasonSelection>() {
                 StatusCode::UNPROCESSABLE_ENTITY
             } else {
                 StatusCode::BAD_GATEWAY

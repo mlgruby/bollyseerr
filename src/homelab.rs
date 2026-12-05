@@ -1,12 +1,15 @@
 use crate::config::Config;
 use crate::db::Database;
-use crate::models::{DeleteResult, HomelabStatus, MediaType, RequestResult, TvdbMapping};
+use crate::models::{
+    AllSeasons, DeleteResult, HomelabStatus, MediaType, RequestResult, RequestSeason,
+    SeasonRequestStatus, SeasonSelection, TvdbMapping,
+};
 use crate::tmdb::TmdbClient;
 use anyhow::{Context, Result, anyhow};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, info, warn};
@@ -20,6 +23,10 @@ pub struct HomelabClient {
 #[derive(Debug, thiserror::Error)]
 #[error("Missing TVDB ID. Link this series to TheTVDB in TMDB before requesting it.")]
 pub struct MissingTvdbId;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct InvalidSeasonSelection(&'static str);
 
 enum SeerrRequestError {
     Rejected(anyhow::Error),
@@ -86,6 +93,51 @@ struct SeerrMediaInfo {
     #[serde(rename = "tmdbId")]
     tmdb_id: Option<i64>,
     status: Option<i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeerrSeriesDetails {
+    seasons: Vec<SeerrSeason>,
+    media_info: Option<SeerrSeriesMedia>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeerrSeason {
+    season_number: i64,
+    episode_count: i64,
+}
+
+#[derive(Default, Deserialize)]
+struct SeerrSeriesMedia {
+    #[serde(default)]
+    seasons: Vec<SeerrSeasonState>,
+    #[serde(default)]
+    requests: Vec<SeerrSeriesRequest>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeerrSeasonState {
+    season_number: i64,
+    status: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeerrSeriesRequest {
+    status: i32,
+    #[serde(default)]
+    is4k: bool,
+    #[serde(default)]
+    seasons: Vec<SeerrRequestedSeason>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeerrRequestedSeason {
+    season_number: i64,
 }
 
 impl HomelabClient {
@@ -266,15 +318,96 @@ impl HomelabClient {
         Ok(updated)
     }
 
+    pub async fn request_seasons(&self, tmdb_id: i64) -> Result<Vec<RequestSeason>> {
+        let key = self
+            .config
+            .resolve_seerr_api_key()
+            .context("Jellyseerr must be configured to request specific seasons")?;
+        self.fetch_seerr_seasons(&key, tmdb_id).await
+    }
+
+    async fn fetch_seerr_seasons(&self, api_key: &str, tmdb_id: i64) -> Result<Vec<RequestSeason>> {
+        let response = self
+            .client
+            .get(format!("{}/api/v1/tv/{tmdb_id}", self.config.seerr_url))
+            .header("X-Api-Key", api_key)
+            .send()
+            .await
+            .map_err(|_| anyhow!("Could not load seasons from Jellyseerr"))?;
+        if !response.status().is_success() {
+            anyhow::bail!(
+                "Jellyseerr could not load seasons (HTTP {})",
+                response.status()
+            );
+        }
+        let details: SeerrSeriesDetails = response
+            .json()
+            .await
+            .map_err(|_| anyhow!("Jellyseerr returned unreadable season details"))?;
+        let media = details.media_info.unwrap_or_default();
+        let requested: HashSet<_> = media
+            .requests
+            .iter()
+            // Seerr ignores declined (3) and completed (5) requests when checking coverage.
+            .filter(|request| !request.is4k && !matches!(request.status, 3 | 5))
+            .flat_map(|request| request.seasons.iter().map(|season| season.season_number))
+            .collect();
+        let states: HashMap<_, _> = media
+            .seasons
+            .into_iter()
+            .map(|season| (season.season_number, season.status))
+            .collect();
+        let mut seasons: Vec<_> = details
+            .seasons
+            .into_iter()
+            .filter(|season| season.season_number > 0)
+            .map(|season| RequestSeason {
+                season_number: season.season_number,
+                episode_count: season.episode_count,
+                status: match states.get(&season.season_number) {
+                    Some(4) => SeasonRequestStatus::PartiallyAvailable,
+                    Some(5) => SeasonRequestStatus::InLibrary,
+                    Some(2 | 3) => SeasonRequestStatus::Requested,
+                    Some(6) => SeasonRequestStatus::Unavailable,
+                    _ if requested.contains(&season.season_number) => {
+                        SeasonRequestStatus::Requested
+                    }
+                    _ if season.episode_count <= 0 => SeasonRequestStatus::Unavailable,
+                    _ => SeasonRequestStatus::Requestable,
+                },
+            })
+            .collect();
+        seasons.sort_by_key(|season| season.season_number);
+        seasons.dedup_by_key(|season| season.season_number);
+        Ok(seasons)
+    }
+
     pub async fn request_media(
         &self,
         db: &Database,
         tmdb_id: i64,
         media_type: MediaType,
-        seasons: Option<String>,
+        seasons: Option<SeasonSelection>,
     ) -> Result<RequestResult> {
-        db.get_item(tmdb_id, media_type)?
+        let item = db
+            .get_item(tmdb_id, media_type)?
             .ok_or_else(|| anyhow!("Item not found in catalog"))?;
+
+        let selected = if let Some(SeasonSelection::Selected(numbers)) = &seasons {
+            if media_type != MediaType::Tv
+                || numbers.is_empty()
+                || numbers.iter().any(|&n| n <= 0)
+                || numbers.iter().collect::<HashSet<_>>().len() != numbers.len()
+            {
+                return Err(InvalidSeasonSelection(
+                    "Choose one or more distinct regular TV seasons.",
+                )
+                .into());
+            }
+            Some(numbers)
+        } else {
+            None
+        };
 
         let tvdb_id = if media_type == MediaType::Tv {
             let mapping = self.tmdb.get_tvdb_mapping(tmdb_id).await?;
@@ -289,8 +422,19 @@ impl HomelabClient {
 
         // 1. Primary path: Request via Seerr API
         if let Some(seerr_key) = self.config.resolve_seerr_api_key() {
+            if let Some(numbers) = selected {
+                let options = self.fetch_seerr_seasons(&seerr_key, tmdb_id).await?;
+                if !numbers.iter().all(|number| {
+                    options.iter().any(|season| {
+                        season.season_number == *number
+                            && season.status == SeasonRequestStatus::Requestable
+                    })
+                }) {
+                    return Err(InvalidSeasonSelection("One or more selected seasons are already requested, available, or missing. Refresh the season list and try again.").into());
+                }
+            }
             match self
-                .request_via_seerr(&seerr_key, tmdb_id, media_type, seasons.clone())
+                .request_via_seerr(&seerr_key, tmdb_id, media_type, seasons.as_ref())
                 .await
             {
                 Ok(seerr_req_id) => {
@@ -298,22 +442,32 @@ impl HomelabClient {
                         "Successfully requested {:?} (TMDB {}) via Seerr (request_id={})",
                         media_type, tmdb_id, seerr_req_id
                     );
+                    let status = if selected.is_some()
+                        && matches!(
+                            item.homelab_status,
+                            HomelabStatus::Available | HomelabStatus::PartiallyAvailable
+                        ) {
+                        HomelabStatus::PartiallyAvailable
+                    } else {
+                        HomelabStatus::Requested
+                    };
                     db.update_homelab_status(
                         tmdb_id,
                         media_type,
-                        HomelabStatus::Requested,
+                        status,
                         None,
                         None,
                         Some(seerr_req_id),
                     )?;
                     return Ok(RequestResult {
                         success: true,
-                        status: HomelabStatus::Requested,
+                        status,
                         message: "Requested via Jellyseerr (Seerr)".to_string(),
                         via: "seerr".to_string(),
                     });
                 }
                 Err(SeerrRequestError::Unconfirmed(error)) => return Err(error),
+                Err(SeerrRequestError::Rejected(error)) if selected.is_some() => return Err(error),
                 Err(SeerrRequestError::Rejected(e)) => {
                     warn!(
                         "Seerr request failed for {:?} TMDB {}, falling back to direct Radarr/Sonarr: {e:#}",
@@ -321,6 +475,10 @@ impl HomelabClient {
                     );
                 }
             }
+        }
+
+        if selected.is_some() {
+            anyhow::bail!("Jellyseerr must be configured to request specific seasons");
         }
 
         // 2. Fallback path: Direct to Radarr (for Movie) or Sonarr (for TV)
@@ -700,7 +858,7 @@ impl HomelabClient {
         api_key: &str,
         tmdb_id: i64,
         media_type: MediaType,
-        seasons: Option<String>,
+        seasons: Option<&SeasonSelection>,
     ) -> std::result::Result<i64, SeerrRequestError> {
         let url = format!("{}/api/v1/request", self.config.seerr_url);
         let body = match media_type {
@@ -709,8 +867,7 @@ impl HomelabClient {
                 "mediaId": tmdb_id,
             }),
             MediaType::Tv => {
-                // In Seerr API v1, requesting all seasons accepts "seasons": "all"
-                let s = seasons.unwrap_or_else(|| "all".to_string());
+                let s = seasons.unwrap_or(&SeasonSelection::All(AllSeasons::All));
                 json!({
                     "mediaType": "tv",
                     "mediaId": tmdb_id,

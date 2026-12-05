@@ -625,3 +625,124 @@ fn discovery_upsert_creates_alert_and_preserves_it_across_refreshes() {
     db.upsert_batch(&[series]).unwrap();
     assert!(!db.get_watchlist().unwrap()[0].alert_unread);
 }
+
+#[tokio::test]
+async fn selected_tv_seasons_are_forwarded_exactly_and_never_fall_back_to_sonarr() {
+    use wiremock::matchers::body_json;
+
+    let sv = MockServer::start().await;
+    let id = 313225;
+    Mock::given(method("GET"))
+        .and(path("/tv/313225/external_ids"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"tvdb_id": 473782})))
+        .mount(&sv)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/v1/tv/313225"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "seasons": [
+                {"seasonNumber": 3, "episodeCount": 5},
+                {"seasonNumber": 1, "episodeCount": 5},
+                {"seasonNumber": 4, "episodeCount": 5},
+                {"seasonNumber": 2, "episodeCount": 5},
+                {"seasonNumber": 0, "episodeCount": 1}
+            ],
+            "mediaInfo": {
+                "requests": [
+                    {"status": 2, "is4k": false, "seasons": [{"seasonNumber": 1}]},
+                    {"status": 2, "is4k": true, "seasons": [{"seasonNumber": 3}]}
+                ],
+                "seasons": [{"seasonNumber": 4, "status": 5}]
+            }
+        })))
+        .mount(&sv)
+        .await;
+    for (season, status) in [(2, 403), (3, 201)] {
+        Mock::given(method("POST"))
+            .and(path("/api/v1/request"))
+            .and(body_json(json!({
+                "mediaType": "tv",
+                "mediaId": id,
+                "seasons": [season]
+            })))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({"id": 91})))
+            .expect(1)
+            .mount(&sv)
+            .await;
+    }
+    let db = Database::open(":memory:").unwrap();
+    let mut item = sample_item(id, MediaType::Tv, "Family Kirana Store", "2026-12-04");
+    item.homelab_status = HomelabStatus::PartiallyAvailable;
+    db.upsert_item(&item).unwrap();
+    let state = AgentState::new(request_test_config(&sv, &sv, &sv), db.clone());
+    let api = bollyseerr::api::build_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    let http = reqwest::Client::new();
+
+    let options: serde_json::Value = http
+        .get(format!("{base}/api/series/{id}/seasons"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        options,
+        json!([
+            {"season_number": 1, "episode_count": 5, "status": "requested"},
+            {"season_number": 2, "episode_count": 5, "status": "requestable"},
+            {"season_number": 3, "episode_count": 5, "status": "requestable"},
+            {"season_number": 4, "episode_count": 5, "status": "in_library"}
+        ])
+    );
+
+    for seasons in [vec![], vec![0], vec![3, 3], vec![9], vec![1], vec![4]] {
+        let response = http
+            .post(format!("{base}/api/request"))
+            .json(&json!({"media_type":"tv", "tmdb_id":id, "seasons":seasons}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+    }
+    let rejected = http
+        .post(format!("{base}/api/request"))
+        .json(&json!({"media_type":"tv", "tmdb_id":id, "seasons":[2]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), 502);
+    assert!(
+        sv.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|request| !request.url.path().starts_with("/api/v3/"))
+    );
+
+    let result: serde_json::Value = http
+        .post(format!("{base}/api/request"))
+        .json(&json!({"media_type":"tv", "tmdb_id":id, "seasons":[3]}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(result["via"], "seerr");
+    assert_eq!(
+        db.get_item(id, MediaType::Tv)
+            .unwrap()
+            .unwrap()
+            .seerr_request_id,
+        Some(91)
+    );
+    server.abort();
+}
